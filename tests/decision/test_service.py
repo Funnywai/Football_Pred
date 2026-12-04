@@ -504,7 +504,8 @@ def test_decision_binds_active_experiment_and_epoch_key(
     log = session.execute(select(DecisionLog)).scalar_one()
     assert bet.experiment_id == experiment.id
     assert log.experiment_id == experiment.id
-    assert bet.decision_slot_key == f"g1:{experiment.id}:{match.id}:T-30m"
+    assert bet.decision_slot_key == f"g2:{experiment.id}:{match.id}:T-30m"
+    assert log.decision_slot_key == bet.decision_slot_key
 
 
 def test_missing_snapshot_is_skipped_with_clear_reason(
@@ -543,3 +544,305 @@ def test_match_specific_result_absence_does_not_degrade_source(
 
     assert result.status in {"bet", "no_bet"}
     assert "source_degraded" not in result.reason
+
+
+def _seed_finished_history(
+    session: Session,
+    competition_id: uuid.UUID,
+    home_team_id: uuid.UUID,
+    away_team_id: uuid.UUID,
+    *,
+    games_per_team: int,
+) -> None:
+    sparring = Team(
+        slug=f"sparring-{uuid.uuid4().hex[:6]}",
+        name="Sparring",
+        short_name="SPR",
+        country="England",
+    )
+    session.add(sparring)
+    session.flush()
+    for i in range(games_per_team):
+        kickoff = NOW - timedelta(days=30 - i * 2)
+        session.add(
+            Match(
+                competition_id=competition_id,
+                season="2026/27",
+                kickoff_at=kickoff,
+                first_seen_at=kickoff - timedelta(days=1),
+                home_team_id=home_team_id,
+                away_team_id=sparring.id,
+                status=MatchStatus.FINISHED,
+                home_goals_90=2,
+                away_goals_90=1,
+                source_match_ids={},
+                coverage_flags=[],
+            )
+        )
+        session.add(
+            Match(
+                competition_id=competition_id,
+                season="2026/27",
+                kickoff_at=kickoff + timedelta(hours=3),
+                first_seen_at=kickoff - timedelta(days=1),
+                home_team_id=sparring.id,
+                away_team_id=away_team_id,
+                status=MatchStatus.FINISHED,
+                home_goals_90=1,
+                away_goals_90=1,
+                source_match_ids={},
+                coverage_flags=[],
+            )
+        )
+    session.flush()
+
+
+def test_dc_elo_v3_g2_places_balanced_bet_when_gates_pass(session: Session) -> None:
+    experiment = create_next_experiment(
+        session,
+        label="dc-elo-v3-g2",
+        model_version="dc-elo-v3",
+        strategy_version="g2",
+        lane="deterministic",
+    )
+    match, snapshot = _seed(
+        session,
+        odds={Side.H: "2.18", Side.D: "3.40", Side.A: "3.70"},
+    )
+    _seed_finished_history(
+        session,
+        match.competition_id,
+        match.home_team_id,
+        match.away_team_id,
+        games_per_team=8,
+    )
+
+    result = decide_match(session, match, snapshot, now=NOW)
+
+    assert result.status == "bet"
+    assert result.selected_side is Side.H
+    assert result.prediction is not None
+    assert result.prediction.model_version == "dc-elo-v3"
+    bet = session.execute(select(PaperBet)).scalar_one()
+    assert bet.experiment_id == experiment.id
+    assert bet.decision_slot_key == f"g2:{experiment.id}:{match.id}:T-30m"
+    assert bet.odds_decimal == D("2.1800")
+
+
+def test_dc_elo_v3_g2_blocks_insufficient_history(session: Session) -> None:
+    create_next_experiment(
+        session,
+        label="dc-elo-v3-g2",
+        model_version="dc-elo-v3",
+        strategy_version="g2",
+        lane="deterministic",
+    )
+    match, snapshot = _seed(
+        session,
+        odds={Side.H: "2.18", Side.D: "3.40", Side.A: "3.70"},
+    )
+    _seed_finished_history(
+        session,
+        match.competition_id,
+        match.home_team_id,
+        match.away_team_id,
+        games_per_team=2,
+    )
+
+    result = decide_match(session, match, snapshot, now=NOW)
+
+    assert result.status == "no_bet"
+    assert "insufficient team match history" in result.reason
+    assert _prediction_count(session) == 3
+    assert _bet_count(session) == 0
+
+
+def test_dc_elo_v3_g2_blocks_longshot_and_hallucinated_ev(
+    session: Session, monkeypatch
+) -> None:
+    create_next_experiment(
+        session,
+        label="dc-elo-v3-g2",
+        model_version="dc-elo-v3",
+        strategy_version="g2",
+        lane="deterministic",
+    )
+    match, snapshot = _seed(
+        session,
+        odds={Side.H: "1.40", Side.D: "4.50", Side.A: "8.00"},
+    )
+    _seed_finished_history(
+        session,
+        match.competition_id,
+        match.home_team_id,
+        match.away_team_id,
+        games_per_team=8,
+    )
+
+    fake_dc_pred = SimpleNamespace(
+        prediction=HadPrediction(
+            p_home=D("0.55"),
+            p_draw=D("0.20"),
+            p_away=D("0.25"),
+            score_distribution=MappingProxyType(
+                {
+                    (1, 0): D("0.55"),
+                    (0, 0): D("0.20"),
+                    (0, 1): D("0.25"),
+                }
+            ),
+            tail_mass=D("0"),
+            score_grid_max=1,
+            tail_handling="dc_elo_power_logpool",
+            model_version="dc-elo-v3",
+        ),
+        min_effective_matches=D("8.0"),
+        stat_weight=D("0.25"),
+        pure_probabilities=MappingProxyType(
+            {Side.H: D("0.55"), Side.D: D("0.20"), Side.A: D("0.25")}
+        ),
+        market_probabilities=None,
+    )
+    monkeypatch.setattr(
+        "packages.decision.service.predict_dc_elo_had",
+        lambda *_args, **_kwargs: fake_dc_pred,
+    )
+
+    result = decide_match(session, match, snapshot, now=NOW)
+
+    assert result.status == "no_bet"
+    assert _bet_count(session) == 0
+
+
+def test_challenger_lane_can_run_dc_elo_v3_pure(session: Session) -> None:
+    primary = create_next_experiment(
+        session,
+        label="dc-elo-v3-g2",
+        model_version="dc-elo-v3",
+        strategy_version="g2",
+        lane="deterministic",
+    )
+    challenger = create_next_experiment(
+        session,
+        label="dc-elo-v3-pure-g2",
+        model_version="dc-elo-v3-pure",
+        strategy_version="g2",
+        lane="challenger",
+    )
+    match, snapshot = _seed(
+        session,
+        odds={Side.H: "2.18", Side.D: "3.40", Side.A: "3.70"},
+    )
+    _seed_finished_history(
+        session,
+        match.competition_id,
+        match.home_team_id,
+        match.away_team_id,
+        games_per_team=8,
+    )
+
+    result = decide_match(session, match, snapshot, now=NOW)
+
+    assert result.status == "bet"
+    bets = {bet.experiment_id: bet for bet in session.scalars(select(PaperBet)).all()}
+    assert set(bets) == {primary.id, challenger.id}
+    model_versions = {
+        row.model_version
+        for row in session.scalars(select(ModelPrediction)).all()
+    }
+    assert model_versions == {"dc-elo-v3", "dc-elo-v3-pure"}
+
+
+def test_decide_match_v4_g3_ranks_kelly_and_scales_unconfirmed_lineup(
+    session: Session,
+) -> None:
+    from packages.db.models import Lineup
+    from packages.domain.enums import LineupType
+
+    create_next_experiment(
+        session,
+        label="dc-elo-v4-g3",
+        model_version="dc-elo-v4",
+        strategy_version="g3",
+        lane="deterministic",
+    )
+    match_unconfirmed, snap1 = _seed(
+        session,
+        odds={Side.H: "2.35", Side.D: "3.40", Side.A: "3.70"},
+    )
+    _seed_finished_history(
+        session,
+        match_unconfirmed.competition_id,
+        match_unconfirmed.home_team_id,
+        match_unconfirmed.away_team_id,
+        games_per_team=8,
+    )
+
+    res1 = decide_match(session, match_unconfirmed, snap1, now=NOW)
+    assert res1.status == "bet"
+    assert res1.prediction is not None
+    assert res1.prediction.model_version == "dc-elo-v4"
+    assert res1.stake is not None
+
+    # Second match with confirmed standard lineups gets full stake scaling (no 0.75 penalty).
+    match_confirmed = Match(
+        competition_id=match_unconfirmed.competition_id,
+        season="2026/27",
+        kickoff_at=KICKOFF + timedelta(minutes=1),
+        first_seen_at=NOW - timedelta(days=1),
+        home_team_id=match_unconfirmed.home_team_id,
+        away_team_id=match_unconfirmed.away_team_id,
+        status=MatchStatus.SCHEDULED,
+        source_match_ids={},
+        coverage_flags=[],
+    )
+    session.add(match_confirmed)
+    session.flush()
+    snap2 = OddsSnapshot(
+        match_id=match_confirmed.id,
+        market=MarketType.HAD,
+        snapshot_kind=SnapshotKind.T30M,
+        snapshot_at=NOW,
+        query_version="test",
+        payload_hash="hash-v4-confirmed",
+        run_id="run-v4",
+    )
+    session.add(snap2)
+    session.flush()
+    for idx, (side, price) in enumerate(
+        ((Side.H, "2.35"), (Side.D, "3.40"), (Side.A, "3.70"))
+    ):
+        session.add(
+            MarketLine(
+                snapshot_id=snap2.id,
+                odds_type=MarketType.HAD,
+                condition_raw="0.0",
+                line_index=idx,
+                side=side,
+                odds_decimal=D(price),
+                pool_status="SELLINGSTARTED",
+                line_status="AVAILABLE",
+                is_main=True,
+                offer_early_settlement=False,
+            )
+        )
+    for tid in (match_confirmed.home_team_id, match_confirmed.away_team_id):
+        session.add(
+            Lineup(
+                match_id=match_confirmed.id,
+                team_id=tid,
+                lineup_type=LineupType.STANDARD,
+                formation="4-3-3",
+                starters=[{"name": "Starter", "position": "FW"}],
+                subs=[],
+                source="fotmob",
+                fetched_at=NOW - timedelta(minutes=10),
+                available_at=NOW - timedelta(minutes=10),
+            )
+        )
+    session.flush()
+
+    res2 = decide_match(session, match_confirmed, snap2, now=NOW)
+    assert res2.status == "bet"
+    assert res2.stake is not None
+    assert res2.stake > res1.stake

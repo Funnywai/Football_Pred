@@ -12,12 +12,20 @@ from packages.db.models import Competition, DecisionLog, Match, OddsSnapshot
 from packages.decision.service import STRATEGY_VERSION, decide_match
 from packages.domain.enums import MarketType, MatchStatus, SnapshotKind
 from packages.ingest.triggers import DECISION_TRIGGER, decision_slot_key
+from packages.ledger.experiments import active_experiment
+from packages.shared.config import get_settings
 from packages.shared.time import ensure_utc
 
 _EPL_CODE: Final[str] = "EPL"
 _DEFAULT_LOOKAHEAD: Final[timedelta] = timedelta(minutes=30)
 _SKIPPED_RERUN_CUTOFF: Final[timedelta] = timedelta(minutes=5)
 _STATUS_SKIPPED: Final[str] = "skipped"
+
+
+def _reconcile_competition_codes() -> tuple[str, ...]:
+    raw = get_settings().paper_competitions
+    codes = tuple(code.strip().upper() for code in raw.split(",") if code.strip())
+    return codes or (_EPL_CODE,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,11 +72,19 @@ def coverage_for_window(
             counts_by_status={},
         )
 
+    experiment = active_experiment(session)
+    strategy_version = (
+        experiment.strategy_version if experiment is not None else STRATEGY_VERSION
+    )
+    experiment_id = (
+        None if (experiment is None or experiment.is_legacy) else experiment.id
+    )
     slot_for_match = {
         match_id: decision_slot_key(
             match_id,
-            strategy_version=STRATEGY_VERSION,
+            strategy_version=strategy_version,
             trigger=DECISION_TRIGGER,
+            experiment_id=experiment_id,
         )
         for match_id in eligible_ids
     }
@@ -118,14 +134,14 @@ def run_decision_reconciliation(
     now: datetime,
     lookahead: timedelta = _DEFAULT_LOOKAHEAD,
 ) -> ReconciliationSummary:
-    """Write the missing T-30m decision log for EPL matches near kickoff."""
+    """Write missing T-30m decision logs for eligible matches near kickoff."""
     current = ensure_utc(now)
     window_end = current + lookahead
     matches = session.scalars(
         select(Match)
         .join(Competition, Competition.id == Match.competition_id)
         .where(
-            Competition.code == _EPL_CODE,
+            Competition.code.in_(_reconcile_competition_codes()),
             Match.status == MatchStatus.SCHEDULED,
             Match.kickoff_at >= current,
             Match.kickoff_at < window_end,
@@ -133,14 +149,27 @@ def run_decision_reconciliation(
         .order_by(Match.kickoff_at, Match.id)
     ).all()
 
+    experiment = active_experiment(session)
+    strategy_version = (
+        experiment.strategy_version if experiment is not None else STRATEGY_VERSION
+    )
+    experiment_id = (
+        None if (experiment is None or experiment.is_legacy) else experiment.id
+    )
+
     reconciled = 0
     errors = 0
     for match in matches:
         snapshot = _latest_t30m_snapshot(session, match.id)
+        slot_key = decision_slot_key(
+            match.id,
+            strategy_version=strategy_version,
+            trigger=DECISION_TRIGGER,
+            experiment_id=experiment_id,
+        )
         latest = session.scalar(
             select(DecisionLog)
-            .where(DecisionLog.match_id == match.id)
-            .order_by(DecisionLog.decision_at.desc(), DecisionLog.id.desc())
+            .where(DecisionLog.decision_slot_key == slot_key)
             .limit(1)
         )
         if latest is not None and not _should_rerun_skipped(latest, snapshot, current):

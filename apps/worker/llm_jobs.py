@@ -11,9 +11,15 @@ from rq.registry import FailedJobRegistry
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from packages.db.models import Availability, Competition, LlmResearchRun, Match
+from packages.db.models import (
+    Availability,
+    Competition,
+    LlmResearchRun,
+    Match,
+    OddsSnapshot,
+)
 from packages.db.session import build_engine, build_session_factory, session_scope
-from packages.domain.enums import MatchStatus
+from packages.domain.enums import MarketType, MatchStatus
 from packages.ingest.evidence import collect_match_evidence
 from packages.ingest.pipeline import build_adapters
 from packages.llm.orchestrator import run_llm_prediction
@@ -23,17 +29,44 @@ from packages.shared.config import get_settings
 from packages.shared.time import ensure_utc, utc_now
 
 _PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm"
-_ASSISTANT_PROMPT_DIR = _PROMPT_DIR / "research"
+_ASSISTANT_PROMPT_DIR = _PROMPT_DIR / "research_v3"
 # Lock for the whole job timeout: the run row is committed before the agent
 # calls start, but this key prevents duplicate enqueues while a job is still
 # queued behind other matches.
 _LLM_DEDUPE_TTL_SECONDS = 20 * 60
 _LLM_PREDICTION_OFFSET = timedelta(minutes=28)
+_FRESH_ODDS_WINDOW_SECONDS = 600
 # Six specialists, red team and judge can take several minutes in total.
 # RQ's default 180s timeout is too short for the 9-call pipeline.
 _LLM_JOB_TIMEOUT_SECONDS = 1200
 
 logger = logging.getLogger(__name__)
+
+
+def _ensure_fresh_t30m_odds(session: Session, match: Match, settings) -> None:
+    if (match.source_match_ids or {}).get("hkjc") is None:
+        return
+    latest = session.scalar(
+        select(func.max(OddsSnapshot.snapshot_at)).where(
+            OddsSnapshot.match_id == match.id,
+            OddsSnapshot.market == MarketType.HAD,
+        )
+    )
+    if (
+        latest is not None
+        and (utc_now() - ensure_utc(latest)).total_seconds() < _FRESH_ODDS_WINDOW_SECONDS
+    ):
+        return
+    from apps.worker.jobs import ingest_secondary_markets, ingest_trigger_odds
+
+    adapters = build_adapters(settings)
+    try:
+        with session.begin_nested():
+            ingest_trigger_odds(session, match, "T-30m", adapters)
+            if settings.hkjc_secondary_markets:
+                ingest_secondary_markets(session, match, "T-30m", adapters)
+    except Exception:
+        logger.exception("fresh T-30m odds refresh failed for match %s", match.id)
 
 
 def _ensure_match_availability(session: Session, match: Match, settings) -> None:
@@ -98,6 +131,8 @@ def run_llm_prediction_job(match_id: str, stage: str = "T-30m") -> dict[str, obj
                             "evidence collection failed for match %s", match_id
                         )
                     _ensure_match_availability(session, match, settings)
+                    if stage == "T-30m":
+                        _ensure_fresh_t30m_odds(session, match, settings)
                 return run_llm_research_assistant(
                     session,
                     uuid.UUID(match_id),
@@ -127,9 +162,9 @@ def enqueue_due_llm_predictions(
         return 0
     current = ensure_utc(now or utc_now())
     if queue is None:
-        from apps.worker.main import build_queue
+        from apps.worker.main import LLM_QUEUE_NAME, build_queue
 
-        queue = build_queue()
+        queue = build_queue(LLM_QUEUE_NAME)
     if session is None:
         engine = build_engine(settings.database_url)
         factory = build_session_factory(engine)

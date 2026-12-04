@@ -52,7 +52,11 @@ def _enqueue_calibration_report(queue: Queue) -> None:
     queue.enqueue("apps.worker.jobs.run_calibration_report")
 
 
-def build_scheduler(queue: Queue | None = None) -> BlockingScheduler:
+def build_scheduler(
+    queue: Queue | None = None,
+    *,
+    llm_queue: Queue | None = None,
+) -> BlockingScheduler:
     grace_seconds = int(TRIGGER_SCAN_MISFIRE_GRACE.total_seconds())
     scheduler = BlockingScheduler(
         timezone=HONG_KONG_TIMEZONE,
@@ -67,6 +71,14 @@ def build_scheduler(queue: Queue | None = None) -> BlockingScheduler:
         from apps.worker.main import build_queue
 
         resolved = build_queue()
+    resolved_llm = llm_queue
+    if resolved_llm is None:
+        if queue is not None:
+            resolved_llm = queue
+        else:
+            from apps.worker.main import LLM_QUEUE_NAME, build_queue
+
+            resolved_llm = build_queue(LLM_QUEUE_NAME)
 
     scheduler.add_job(
         lambda: _enqueue_daily_ingest(resolved),
@@ -88,7 +100,7 @@ def build_scheduler(queue: Queue | None = None) -> BlockingScheduler:
         misfire_grace_time=grace_seconds,
     )
     scheduler.add_job(
-        lambda: _enqueue_due_llm_predictions(resolved),
+        lambda: _enqueue_due_llm_predictions(resolved_llm),
         IntervalTrigger(
             seconds=int(TRIGGER_SCAN_INTERVAL.total_seconds()),
             timezone=HONG_KONG_TIMEZONE,

@@ -55,6 +55,26 @@ services:
     environment:
       FP_DATABASE_URL: ${FP_DATABASE_URL:?FP_DATABASE_URL is required}
       FP_REDIS_URL: ${FP_REDIS_URL:-redis://redis:6379/0}
+      FP_WORKER_QUEUES: football
+      FP_HKJC_SECONDARY_MARKETS: ${FP_HKJC_SECONDARY_MARKETS:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker-llm:
+    build: .
+    command: uv run python -m apps.worker.main
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      FP_DATABASE_URL: ${FP_DATABASE_URL:?FP_DATABASE_URL is required}
+      FP_REDIS_URL: ${FP_REDIS_URL:-redis://redis:6379/0}
+      FP_WORKER_QUEUES: football-llm
+      FP_HKJC_SECONDARY_MARKETS: ${FP_HKJC_SECONDARY_MARKETS:-true}
     depends_on:
       postgres:
         condition: service_healthy

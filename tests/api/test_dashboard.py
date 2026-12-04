@@ -646,3 +646,81 @@ def test_prediction_days_and_date_filter(app, client):
     day = days[0]["date"]
     assert len(client.get(f"/dashboard/predictions?date={day}").json()) == 1
     assert client.get("/dashboard/predictions?date=1900-01-01").json() == []
+
+
+def test_predictions_and_challenger_follow_active_experiment_model_version(app, client):
+    seeded = _seed(app)
+    session = app.state.session_factory()
+    try:
+        deterministic = create_next_experiment(
+            session,
+            label="dc-elo-v3-g2",
+            model_version="dc-elo-v3",
+            strategy_version="g2",
+            lane="deterministic",
+        )
+        challenger = create_next_experiment(
+            session,
+            label="dc-elo-v3-pure-g2",
+            model_version="dc-elo-v3-pure",
+            strategy_version="g2",
+            lane="challenger",
+        )
+        match_id = seeded["match_id"]
+        for mv, exp_id in (
+            ("dc-elo-v3", deterministic.id),
+            ("dc-elo-v3-pure", challenger.id),
+        ):
+            run_key = f"{mv}:{match_id}:T-30m"
+            for side, probability in (
+                (Side.H, "0.500000"),
+                (Side.D, "0.250000"),
+                (Side.A, "0.250000"),
+            ):
+                session.add(
+                    ModelPrediction(
+                        match_id=match_id,
+                        market=MarketType.HAD,
+                        line_key="0.0",
+                        outcome=side,
+                        probability=D(probability),
+                        score_distribution={},
+                        decision_at=NOW,
+                        model_version=mv,
+                        analysis_run_key=run_key,
+                    )
+                )
+            session.add(
+                DecisionLog(
+                    experiment_id=exp_id,
+                    match_id=match_id,
+                    decision_slot_key=f"g2:{exp_id}:{match_id}:T-30m",
+                    snapshot_id=None,
+                    decision_at=NOW,
+                    status="no_bet",
+                    reason="below min edge",
+                    model_version=mv,
+                    prediction_count=3,
+                    paper_bet_id=None,
+                )
+            )
+        session.commit()
+    finally:
+        session.close()
+
+    primary_preds = client.get("/dashboard/predictions").json()
+    assert len(primary_preds) == 1
+    assert primary_preds[0]["model_version"] == "dc-elo-v3"
+    assert primary_preds[0]["decision_status"] == "no_bet"
+
+    primary_days = client.get("/dashboard/predictions/days").json()
+    assert len(primary_days) == 1
+
+    challenger_preds = client.get("/dashboard/predictions?lane=challenger").json()
+    assert len(challenger_preds) == 1
+    assert challenger_preds[0]["model_version"] == "dc-elo-v3-pure"
+    assert challenger_preds[0]["decision_status"] == "no_bet"
+
+    challenger_summary = client.get("/dashboard/challenger").json()
+    assert challenger_summary["experiment"]["model_version"] == "dc-elo-v3-pure"
+    assert challenger_summary["counts"]["predictions"] == 3

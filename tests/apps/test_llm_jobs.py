@@ -175,3 +175,34 @@ def test_recovery_requeues_abandoned_job_and_clears_stale_running_row(monkeypatc
     finally:
         session.close()
         engine.dispose()
+
+
+def test_enqueue_due_llm_predictions_defaults_to_llm_queue(monkeypatch):
+    from apps.worker import main as worker_main
+
+    captured: list[str] = []
+
+    def _fake_build_queue(queue_name: str = worker_main.QUEUE_NAME):
+        captured.append(queue_name)
+        return _Queue()
+
+    settings = SimpleNamespace(
+        llm_enabled=True,
+        database_url="sqlite+pysqlite:///:memory:",
+        llm_competitions="EPL",
+    )
+    engine, session = _session()
+    try:
+        _seed(session, NOW + timedelta(minutes=10))
+        monkeypatch.setattr(llm_jobs, "get_settings", lambda: settings)
+        monkeypatch.setattr(worker_main, "build_queue", _fake_build_queue)
+        assert llm_jobs.enqueue_due_llm_predictions(now=NOW, session=session) == 1
+        assert captured == ["football-llm"]
+        assert worker_main.configured_queue_names("football") == ["football"]
+        assert worker_main.configured_queue_names("football,football-llm") == [
+            "football",
+            "football-llm",
+        ]
+    finally:
+        session.close()
+        engine.dispose()

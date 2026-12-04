@@ -383,6 +383,18 @@ def _decision_for_match(
     model_version: str | None = None,
 ) -> DecisionLog | None:
     if experiment_id is not None:
+        scoped = _safe_scalar(
+            session,
+            select(DecisionLog)
+            .where(
+                DecisionLog.experiment_id == experiment_id,
+                DecisionLog.match_id == match_id,
+            )
+            .order_by(DecisionLog.decision_at.desc(), DecisionLog.id.desc())
+            .limit(1),
+        )
+        if scoped is not None:
+            return scoped
         found = _safe_scalar(
             session,
             select(DecisionLog).where(
@@ -392,14 +404,15 @@ def _decision_for_match(
         )
         if found is not None:
             return found
-    legacy = _safe_scalar(
-        session,
-        select(DecisionLog).where(
-            DecisionLog.decision_slot_key == f"g1:{match_id}:T-30m"
-        ),
-    )
-    if legacy is not None:
-        return legacy
+    if experiment_id is None or model_version in (None, "poisson-v1"):
+        legacy = _safe_scalar(
+            session,
+            select(DecisionLog).where(
+                DecisionLog.decision_slot_key == f"g1:{match_id}:T-30m"
+            ),
+        )
+        if legacy is not None:
+            return legacy
     conditions = [DecisionLog.match_id == match_id]
     if model_version is not None:
         conditions.append(DecisionLog.model_version == model_version)
@@ -412,17 +425,46 @@ def _decision_for_match(
     )
 
 
+def _resolve_predictions_scope(
+    session: Session,
+    model_version: str | None,
+    lane: str | None,
+) -> tuple[LedgerExperiment | None, str]:
+    if lane == "challenger":
+        exp = active_experiment(session, "challenger")
+        resolved_mv = model_version or (
+            exp.model_version if exp is not None else "poisson-v2-shrunk"
+        )
+        return exp, resolved_mv
+    if lane == "deterministic":
+        exp = active_experiment(session, "deterministic")
+        resolved_mv = model_version or (
+            exp.model_version if exp is not None else "poisson-v1"
+        )
+        return exp, resolved_mv
+    if model_version is not None:
+        challenger_exp = active_experiment(session, "challenger")
+        if model_version == "poisson-v2-shrunk" or (
+            challenger_exp is not None
+            and challenger_exp.model_version == model_version
+        ):
+            return challenger_exp, model_version
+        return active_experiment(session, "deterministic"), model_version
+    exp = active_experiment(session, "deterministic")
+    return exp, exp.model_version if exp is not None else "poisson-v1"
+
+
 @router.get("/predictions")
 def predictions(
     session: SessionDep,
     limit: int = 200,
-    model_version: str = "poisson-v1",
+    model_version: str | None = None,
+    lane: str | None = None,
     date_str: Annotated[str | None, Query(alias="date")] = None,
 ) -> list[dict[str, Any]]:
     clamped = max(1, min(limit, 200))
-    experiment = active_experiment(
-        session,
-        "challenger" if model_version == "poisson-v2-shrunk" else "deterministic",
+    experiment, resolved_model_version = _resolve_predictions_scope(
+        session, model_version, lane
     )
     run_stats = (
         select(
@@ -432,7 +474,7 @@ def predictions(
             func.count(func.distinct(ModelPrediction.outcome)).label("outcome_count"),
         )
         .where(
-            ModelPrediction.model_version == model_version,
+            ModelPrediction.model_version == resolved_model_version,
             ModelPrediction.market == _HAD,
             ModelPrediction.line_key == _HAD_LINE,
             ModelPrediction.outcome.in_(_SIDES),
@@ -535,7 +577,7 @@ def predictions(
             session,
             match_id,
             experiment_id=experiment.id if experiment is not None else None,
-            model_version=model_version,
+            model_version=resolved_model_version,
         )
         output.append(
             {
@@ -575,14 +617,18 @@ def predictions(
 @router.get("/predictions/days")
 def prediction_days(
     session: SessionDep,
-    model_version: str = "poisson-v1",
+    model_version: str | None = None,
+    lane: str | None = None,
 ) -> list[dict[str, Any]]:
+    _, resolved_model_version = _resolve_predictions_scope(
+        session, model_version, lane
+    )
     rows = _safe_all(
         session,
         select(Match.id, Match.kickoff_at)
         .join(ModelPrediction, ModelPrediction.match_id == Match.id)
         .where(
-            ModelPrediction.model_version == model_version,
+            ModelPrediction.model_version == resolved_model_version,
             ModelPrediction.market == _HAD,
             ModelPrediction.line_key == _HAD_LINE,
             ModelPrediction.outcome.in_(_SIDES),
@@ -748,7 +794,7 @@ def challenger(request: Request, session: SessionDep) -> dict[str, Any]:
                     select(func.count())
                     .select_from(ModelPrediction)
                     .where(
-                        ModelPrediction.model_version == "poisson-v2-shrunk"
+                        ModelPrediction.model_version == experiment.model_version
                     ),
                 )
                 or 0

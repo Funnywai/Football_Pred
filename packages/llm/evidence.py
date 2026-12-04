@@ -18,9 +18,21 @@ from packages.db.models import (
     MarketLine,
     Match,
     OddsSnapshot,
+    Player,
     Team,
 )
-from packages.domain.enums import MarketType, MatchStatus, Side
+from packages.domain.enums import MarketType, MatchStatus, Side, SnapshotKind
+from packages.models.dixon_coles import (
+    DEFAULT_K_REST,
+    DEFAULT_MAX_STAT_WEIGHT,
+    DEFAULT_XG_WEIGHT,
+    V4_MODEL_VERSION,
+    extract_team_xg_rates,
+    fit_dc_glm_v4_ratings,
+    power_devig,
+    power_devig_two_way,
+    predict_dc_elo_had,
+)
 from packages.shared.time import ensure_utc
 
 
@@ -38,17 +50,21 @@ def _recent_matches(
     team_id: uuid.UUID,
     as_of: datetime,
     limit: int = 5,
+    *,
+    all_competitions: bool = False,
 ) -> list[dict[str, Any]]:
+    conditions = [
+        Match.status == MatchStatus.FINISHED,
+        Match.home_goals_90.is_not(None),
+        Match.away_goals_90.is_not(None),
+        Match.kickoff_at < as_of,
+        or_(Match.home_team_id == team_id, Match.away_team_id == team_id),
+    ]
+    if not all_competitions:
+        conditions.append(Match.competition_id == match.competition_id)
     rows = session.scalars(
         select(Match)
-        .where(
-            Match.competition_id == match.competition_id,
-            Match.status == MatchStatus.FINISHED,
-            Match.home_goals_90.is_not(None),
-            Match.away_goals_90.is_not(None),
-            Match.kickoff_at < as_of,
-            or_(Match.home_team_id == team_id, Match.away_team_id == team_id),
-        )
+        .where(*conditions)
         .order_by(Match.kickoff_at.desc())
         .limit(limit)
     ).all()
@@ -59,24 +75,125 @@ def _recent_matches(
         goals_against = row.away_goals_90 if is_home else row.home_goals_90
         opponent_id = row.away_team_id if is_home else row.home_team_id
         opponent = session.get(Team, opponent_id)
+        comp = session.get(Competition, row.competition_id) if all_competitions else None
         if goals_for > goals_against:
             result = "W"
         elif goals_for < goals_against:
             result = "L"
         else:
             result = "D"
-        output.append(
-            {
-                "match_id": str(row.id),
-                "kickoff_at": _iso(row.kickoff_at),
-                "opponent": opponent.name if opponent is not None else None,
-                "venue": "home" if is_home else "away",
-                "goals_for": goals_for,
-                "goals_against": goals_against,
-                "result": result,
-            }
-        )
+        entry: dict[str, Any] = {
+            "match_id": str(row.id),
+            "kickoff_at": _iso(row.kickoff_at),
+            "opponent": opponent.name if opponent is not None else None,
+            "venue": "home" if is_home else "away",
+            "goals_for": goals_for,
+            "goals_against": goals_against,
+            "result": result,
+        }
+        if comp is not None:
+            entry["competition"] = comp.code
+        output.append(entry)
     return output
+
+
+def _had_odds_for_snapshot(
+    session: Session, snapshot_id: uuid.UUID
+) -> tuple[dict[Side, Decimal], list[MarketLine]]:
+    line_rows = list(
+        session.scalars(
+            select(MarketLine).where(
+                MarketLine.snapshot_id == snapshot_id,
+                MarketLine.odds_type == MarketType.HAD,
+                MarketLine.condition_raw == "0.0",
+            )
+        ).all()
+    )
+    odds_map: dict[Side, Decimal] = {}
+    for line in line_rows:
+        if isinstance(line.side, Side):
+            odds_map[line.side] = line.odds_decimal
+    return odds_map, line_rows
+
+
+def _secondary_market_summary(
+    session: Session,
+    *,
+    match_id: uuid.UUID,
+    market: MarketType,
+    expected_sides: tuple[Side, Side],
+    cutoff: datetime,
+) -> tuple[str | None, tuple[Decimal, Decimal] | None, dict[str, Any] | None]:
+    snapshot = session.scalar(
+        select(OddsSnapshot)
+        .where(
+            OddsSnapshot.match_id == match_id,
+            OddsSnapshot.market == market,
+            OddsSnapshot.snapshot_at <= cutoff,
+        )
+        .order_by(OddsSnapshot.snapshot_at.desc(), OddsSnapshot.id.desc())
+        .limit(1)
+    )
+    if snapshot is None:
+        return None, None, None
+    rows = list(
+        session.scalars(
+            select(MarketLine)
+            .where(
+                MarketLine.snapshot_id == snapshot.id,
+                MarketLine.odds_type == market,
+                MarketLine.side.in_(expected_sides),
+            )
+            .order_by(MarketLine.is_main.desc(), MarketLine.line_index.asc())
+        ).all()
+    )
+    grouped: dict[str, dict[Side, MarketLine]] = {}
+    order: list[str] = []
+    for row in rows:
+        if row.condition_raw not in grouped:
+            grouped[row.condition_raw] = {}
+            order.append(row.condition_raw)
+        grouped[row.condition_raw][row.side] = row
+    for condition_raw in order:
+        pair = grouped[condition_raw]
+        if expected_sides[0] in pair and expected_sides[1] in pair:
+            o1 = pair[expected_sides[0]].odds_decimal
+            o2 = pair[expected_sides[1]].odds_decimal
+            devig = power_devig_two_way(o1, o2)
+            summary: dict[str, Any] = {
+                "line": condition_raw,
+                "snapshot_at": _iso(snapshot.snapshot_at),
+                "odds": {
+                    expected_sides[0].value: _decimal(o1),
+                    expected_sides[1].value: _decimal(o2),
+                },
+            }
+            if devig is not None:
+                summary["power_devig_implied"] = {
+                    expected_sides[0].value: str(devig[0].quantize(Decimal("0.0001"))),
+                    expected_sides[1].value: str(devig[1].quantize(Decimal("0.0001"))),
+                }
+            return condition_raw, (o1, o2), summary
+    return None, None, None
+
+
+def _player_roster_summary(items: object) -> list[dict[str, str | None]]:
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, str | None]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        pos = item.get("position")
+        if name or pos:
+            out.append(
+                {
+                    "name": str(name) if name is not None else None,
+                    "position": str(pos) if pos is not None else None,
+                }
+            )
+    return out
 
 
 def build_evidence_packet(
@@ -96,39 +213,154 @@ def build_evidence_packet(
     if competition is None or home is None or away is None:
         raise ValueError(f"incomplete match {match_id}")
 
-    snapshot = session.scalar(
-        select(OddsSnapshot)
-        .where(
-            OddsSnapshot.match_id == match.id,
-            OddsSnapshot.market == MarketType.HAD,
-            OddsSnapshot.snapshot_at <= cutoff,
-        )
-        .order_by(OddsSnapshot.snapshot_at.desc(), OddsSnapshot.id.desc())
-        .limit(1)
+    had_snapshots = list(
+        session.scalars(
+            select(OddsSnapshot)
+            .where(
+                OddsSnapshot.match_id == match.id,
+                OddsSnapshot.market == MarketType.HAD,
+                OddsSnapshot.snapshot_at <= cutoff,
+            )
+            .order_by(OddsSnapshot.snapshot_at.asc(), OddsSnapshot.id.asc())
+        ).all()
     )
+    snapshot = had_snapshots[-1] if had_snapshots else None
     odds: dict[str, str] = {}
     implied: dict[str, str] = {}
+    power_devig_implied: dict[str, str] = {}
+    overround: str | None = None
+    odds_decimal_map: dict[Side, Decimal] = {}
     line_rows: list[MarketLine] = []
     if snapshot is not None:
-        line_rows = list(
-            session.scalars(
-                select(MarketLine).where(
-                    MarketLine.snapshot_id == snapshot.id,
-                    MarketLine.odds_type == MarketType.HAD,
-                    MarketLine.condition_raw == "0.0",
-                )
-            ).all()
-        )
+        odds_decimal_map, line_rows = _had_odds_for_snapshot(session, snapshot.id)
+        raw_sum = Decimal(0)
         for line in line_rows:
-            if isinstance(line.side, Side):
-                key = line.side.value
-            else:
-                key = str(line.side)
-            odds[key] = _decimal(line.odds_decimal)
-            implied[key] = _decimal(Decimal(1) / line.odds_decimal)
+            key = line.side.value if isinstance(line.side, Side) else str(line.side)
+            odds[key] = _decimal(line.odds_decimal) or ""
+            inv = Decimal(1) / line.odds_decimal
+            implied[key] = _decimal(inv) or ""
+            raw_sum += inv
+        if len(odds_decimal_map) == 3:
+            overround = str((raw_sum - Decimal(1)).quantize(Decimal("0.0001")))
+            devig = power_devig(odds_decimal_map)
+            if devig is not None:
+                power_devig_implied = {
+                    side.value: str(prob.quantize(Decimal("0.0001")))
+                    for side, prob in devig.items()
+                }
+
+    market_movement: dict[str, Any] = {}
+    if len(had_snapshots) >= 2:
+        earliest = had_snapshots[0]
+        earliest_odds, _ = _had_odds_for_snapshot(session, earliest.id)
+        if len(earliest_odds) == 3:
+            earliest_devig = power_devig(earliest_odds)
+            market_movement = {
+                "opening_snapshot_at": _iso(earliest.snapshot_at),
+                "opening_kind": earliest.snapshot_kind.value,
+                "opening_odds": {
+                    side.value: _decimal(val) for side, val in earliest_odds.items()
+                },
+            }
+            if earliest_devig is not None:
+                market_movement["opening_power_devig"] = {
+                    side.value: str(prob.quantize(Decimal("0.0001")))
+                    for side, prob in earliest_devig.items()
+                }
+                if power_devig_implied:
+                    market_movement["prob_shift"] = {
+                        side.value: str(
+                            (
+                                Decimal(power_devig_implied[side.value])
+                                - earliest_devig[side]
+                            ).quantize(Decimal("0.0001"))
+                        )
+                        for side in (Side.H, Side.D, Side.A)
+                    }
+        t3h_snap = next(
+            (s for s in reversed(had_snapshots) if s.snapshot_kind == SnapshotKind.T3H),
+            None,
+        )
+        if t3h_snap is not None and t3h_snap.id != earliest.id:
+            t3h_odds, _ = _had_odds_for_snapshot(session, t3h_snap.id)
+            if t3h_odds:
+                market_movement["t3h_odds"] = {
+                    side.value: _decimal(val) for side, val in t3h_odds.items()
+                }
+
+    hdc_line, hdc_odds, hdc_summary = _secondary_market_summary(
+        session,
+        match_id=match.id,
+        market=MarketType.HDC,
+        expected_sides=(Side.H, Side.A),
+        cutoff=cutoff,
+    )
+    hil_line, hil_odds, hil_summary = _secondary_market_summary(
+        session,
+        match_id=match.id,
+        market=MarketType.HIL,
+        expected_sides=(Side.H, Side.L),
+        cutoff=cutoff,
+    )
+    secondary_markets: dict[str, Any] = {}
+    if hdc_summary is not None:
+        secondary_markets["hdc"] = hdc_summary
+    if hil_summary is not None:
+        secondary_markets["hil"] = hil_summary
 
     recent_home = _recent_matches(session, match, match.home_team_id, cutoff)
     recent_away = _recent_matches(session, match, match.away_team_id, cutoff)
+    recent_home_all = _recent_matches(
+        session, match, match.home_team_id, cutoff, limit=6, all_competitions=True
+    )
+    recent_away_all = _recent_matches(
+        session, match, match.away_team_id, cutoff, limit=6, all_competitions=True
+    )
+
+    dc_ratings = fit_dc_glm_v4_ratings(session, as_of=cutoff)
+    xg_rates = extract_team_xg_rates(session, match, as_of=cutoff)
+    valid_had = (
+        len(odds_decimal_map) == 3
+        and all(v > Decimal(1) for v in odds_decimal_map.values())
+    )
+    dc_pred = predict_dc_elo_had(
+        dc_ratings,
+        match.home_team_id,
+        match.away_team_id,
+        odds=odds_decimal_map if valid_had else None,
+        competition_id=match.competition_id,
+        kickoff_at=match.kickoff_at,
+        xg_stats=xg_rates,
+        hdc_line=hdc_line,
+        hdc_odds=hdc_odds,
+        hil_line=hil_line,
+        hil_odds=hil_odds,
+        k_rest=DEFAULT_K_REST,
+        xg_weight=DEFAULT_XG_WEIGHT,
+        max_stat_weight=DEFAULT_MAX_STAT_WEIGHT,
+        model_version=V4_MODEL_VERSION,
+    )
+    rest_home = dc_ratings.team_rest_days(match.home_team_id, match.kickoff_at)
+    rest_away = dc_ratings.team_rest_days(match.away_team_id, match.kickoff_at)
+    quantitative_model: dict[str, Any] = {
+        "model_version": V4_MODEL_VERSION,
+        "pure_probabilities": {
+            side.value: str(prob.quantize(Decimal("0.0001")))
+            for side, prob in dc_pred.pure_probabilities.items()
+        },
+        "blended_probabilities": {
+            "H": str(dc_pred.prediction.p_home.quantize(Decimal("0.0001"))),
+            "D": str(dc_pred.prediction.p_draw.quantize(Decimal("0.0001"))),
+            "A": str(dc_pred.prediction.p_away.quantize(Decimal("0.0001"))),
+        },
+        "stat_weight": str(dc_pred.stat_weight),
+        "min_effective_matches": str(dc_pred.min_effective_matches),
+        "elo": {
+            "home": round(dc_ratings.team_elo(match.home_team_id), 1),
+            "away": round(dc_ratings.team_elo(match.away_team_id), 1),
+        },
+    }
+
     lineups = list(
         session.scalars(
             select(Lineup).where(
@@ -150,6 +382,12 @@ def build_evidence_packet(
             )
         ).all()
     )
+    player_ids = [item.player_id for item in availability if item.player_id is not None]
+    players_by_id: dict[uuid.UUID, Player] = {}
+    if player_ids:
+        for player in session.scalars(select(Player).where(Player.id.in_(player_ids))).all():
+            players_by_id[player.id] = player
+
     evidence_records = list(
         session.scalars(
             select(EvidenceRecord)
@@ -194,6 +432,10 @@ def build_evidence_packet(
             "snapshot_at": _iso(snapshot.snapshot_at) if snapshot is not None else None,
             "odds": odds,
             "implied": implied,
+            "power_devig_implied": power_devig_implied,
+            "overround": overround,
+            "market_movement": market_movement,
+            "secondary_markets": secondary_markets,
             "line_count": len(line_rows),
             "line_status": {
                 (line.side.value if isinstance(line.side, Side) else str(line.side)): line.line_status
@@ -204,16 +446,32 @@ def build_evidence_packet(
                 for line in line_rows
             },
         },
+        "quantitative_model": quantitative_model,
+        "schedule_context": {
+            "home_rest_days": round(rest_home, 1) if rest_home is not None else None,
+            "away_rest_days": round(rest_away, 1) if rest_away is not None else None,
+        },
         "recent_matches": {
             "home": recent_home,
             "away": recent_away,
         },
+        "recent_matches_all": {
+            "home": recent_home_all,
+            "away": recent_away_all,
+        },
         "lineups": [
             {
                 "team_id": str(lineup.team_id),
+                "team": (
+                    home.name
+                    if lineup.team_id == match.home_team_id
+                    else away.name
+                ),
                 "lineup_type": lineup.lineup_type.value,
                 "formation": lineup.formation,
-                "starters": len(lineup.starters or []),
+                "starter_count": len(lineup.starters or []),
+                "starters": _player_roster_summary(lineup.starters),
+                "subs": _player_roster_summary(lineup.subs),
                 "inferred": lineup.inferred,
                 "source": lineup.source,
                 "available_at": _iso(lineup.available_at),
@@ -223,8 +481,26 @@ def build_evidence_packet(
         "availability": [
             {
                 "team_id": str(item.team_id),
+                "team": (
+                    home.name
+                    if item.team_id == match.home_team_id
+                    else away.name
+                ),
+                "player": (
+                    players_by_id[item.player_id].name
+                    if item.player_id and item.player_id in players_by_id
+                    else None
+                ),
+                "position": (
+                    players_by_id[item.player_id].position
+                    if item.player_id and item.player_id in players_by_id
+                    else None
+                ),
                 "status": item.status.value,
                 "reason": item.reason,
+                "expected_return": (
+                    item.expected_return.isoformat() if item.expected_return else None
+                ),
                 "source": item.source,
                 "available_at": _iso(item.available_at),
             }
@@ -246,8 +522,8 @@ def build_evidence_packet(
                 name
                 for name, present in (
                     ("odds", snapshot is not None),
-                    ("home_form", bool(recent_home)),
-                    ("away_form", bool(recent_away)),
+                    ("home_form", bool(recent_home_all)),
+                    ("away_form", bool(recent_away_all)),
                     ("lineups", bool(lineups)),
                 )
                 if not present
@@ -266,6 +542,8 @@ def build_evidence_packet(
                 "source": "football-data.org",
                 "home_count": len(recent_home),
                 "away_count": len(recent_away),
+                "cross_comp_home_count": len(recent_home_all),
+                "cross_comp_away_count": len(recent_away_all),
             },
             "lineups": {
                 "status": "present" if lineups else "missing",
@@ -274,7 +552,7 @@ def build_evidence_packet(
             },
             "availability": {
                 "status": "present" if availability else "missing",
-                "source": "football-data.org",
+                "source": "fotmob",
                 "count": len(availability),
             },
             "weather": {
@@ -302,8 +580,10 @@ def build_evidence_packet(
         "source_refs": [
             f"match:{match.id}",
             *([f"odds:{snapshot.id}"] if snapshot is not None else []),
-            *[f"match:{item['match_id']}" for item in recent_home],
-            *[f"match:{item['match_id']}" for item in recent_away],
+            *{f"match:{item['match_id']}" for item in recent_home},
+            *{f"match:{item['match_id']}" for item in recent_away},
+            *{f"match:{item['match_id']}" for item in recent_home_all},
+            *{f"match:{item['match_id']}" for item in recent_away_all},
             *[f"lineup:{lineup.id}" for lineup in lineups],
             *[f"availability:{item.id}" for item in availability],
             *[f"evidence:{record.id}" for record in evidence_records],

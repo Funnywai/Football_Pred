@@ -447,3 +447,147 @@ def test_parse_finding_coerces_abstain_direction():
 
     assert finding.abstain is True
     assert finding.direction == "abstain"
+
+
+def test_assistant_v3_rejects_negative_ev_and_records_calibration():
+    from packages.db.models import DecisionLog, ModelPrediction
+
+    engine, session = _session()
+    try:
+        match, _snapshot = _seed(session)
+        refs = [f"match:{match.id}"]
+        responses = [
+            _finding(agent_id, refs[0]) for agent_id, _name, _scope in ROLE_AGENTS
+        ]
+        # H probability 0.35 * odds 2.50 - 1 = -0.125 (negative EV) -> must be rejected
+        responses.append(
+            json.dumps(
+                {
+                    "report": {
+                        "summary": "Negative EV pick",
+                        "key_findings": ["negative edge"],
+                        "market_view": "overpriced",
+                        "risks": ["negative EV"],
+                        "reasoning": "should be rejected by risk layer",
+                    },
+                    "probabilities": {"H": 0.35, "D": 0.35, "A": 0.30},
+                    "recommended_side": "H",
+                    "recommended_stake_pct": 0.01,
+                    "confidence": 0.6,
+                    "evidence_refs": refs,
+                    "abstain": False,
+                    "abstain_reason": None,
+                }
+            )
+        )
+        provider = MockProvider(responses)
+
+        result = run_llm_research_assistant(
+            session,
+            match.id,
+            provider=provider,
+            max_workers=1,
+        )
+
+        assert result["status"] == "no_bet"
+        assert result["paper_bet_id"] is None
+        assert "below minimum edge" in result["risk"]["reason"]
+        assert session.scalar(select(PaperBet)) is None
+        preds = session.scalars(
+            select(ModelPrediction).where(ModelPrediction.match_id == match.id)
+        ).all()
+        assert len(preds) == 3
+        assert {p.model_version for p in preds} == {"llm-assistant-v3"}
+        assert session.scalar(select(DecisionLog).where(DecisionLog.match_id == match.id)) is not None
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_evidence_packet_v3_includes_devig_movement_players_and_role_slicing():
+    from packages.db.models import Availability, Lineup, Player
+    from packages.domain.enums import AvailabilityStatus, LineupType
+    from packages.llm.evidence import build_evidence_packet
+    from packages.llm.research_assistant import _role_slice
+
+    engine, session = _session()
+    try:
+        match, _t30 = _seed(session)
+        t24 = OddsSnapshot(
+            match_id=match.id,
+            market=MarketType.HAD,
+            snapshot_kind=SnapshotKind.T24H,
+            snapshot_at=NOW - timedelta(hours=23),
+            query_version="test",
+            payload_hash="open-hash",
+            run_id="open-run",
+        )
+        session.add(t24)
+        session.flush()
+        for idx, (side, price) in enumerate(
+            ((Side.H, "2.80"), (Side.D, "3.10"), (Side.A, "3.60"))
+        ):
+            session.add(
+                MarketLine(
+                    snapshot_id=t24.id,
+                    odds_type=MarketType.HAD,
+                    condition_raw="0.0",
+                    line_index=idx,
+                    side=side,
+                    odds_decimal=D(price),
+                    pool_status="SELLINGSTARTED",
+                    line_status="AVAILABLE",
+                    is_main=True,
+                    offer_early_settlement=False,
+                )
+            )
+        star = Player(name="Bukayo Saka", team_id=match.home_team_id, position="RW")
+        session.add(star)
+        session.flush()
+        session.add(
+            Availability(
+                match_id=match.id,
+                team_id=match.home_team_id,
+                player_id=star.id,
+                status=AvailabilityStatus.INJURY,
+                reason="Hamstring",
+                source="fotmob",
+                fetched_at=NOW,
+                available_at=NOW,
+            )
+        )
+        session.add(
+            Lineup(
+                match_id=match.id,
+                team_id=match.home_team_id,
+                lineup_type=LineupType.STANDARD,
+                formation="4-3-3",
+                starters=[{"name": "David Raya", "position": "GK"}],
+                subs=[{"name": "Ben White", "position": "RB"}],
+                source="fotmob",
+                fetched_at=NOW,
+                available_at=NOW,
+            )
+        )
+        session.commit()
+
+        packet, _digest = build_evidence_packet(session, match.id, as_of=NOW, stage="T-30m")
+        assert packet["market"]["power_devig_implied"]
+        assert "opening_odds" in packet["market"]["market_movement"]
+        assert packet["quantitative_model"]["model_version"] == "dc-elo-v4"
+        assert packet["lineups"][0]["starters"][0]["name"] == "David Raya"
+        assert packet["availability"][0]["player"] == "Bukayo Saka"
+
+        refs = set(packet["source_refs"])
+        form_packet, form_refs = _role_slice("form_agent", packet, refs)
+        assert "market" not in form_packet
+        assert "quantitative_model" not in form_packet
+        assert not any(ref.startswith("odds:") for ref in form_refs)
+
+        mkt_packet, mkt_refs = _role_slice("market_agent", packet, refs)
+        assert "market" in mkt_packet
+        assert "quantitative_model" in mkt_packet
+        assert any(ref.startswith("odds:") for ref in mkt_refs)
+    finally:
+        session.close()
+        engine.dispose()

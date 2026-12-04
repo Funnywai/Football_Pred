@@ -434,3 +434,49 @@ def test_reconciliation_does_not_rerun_a_skip_with_a_snapshot(
     assert summary.reconciled == 0
     log = session.execute(select(DecisionLog)).scalar_one()
     assert log.status == "skipped"
+
+
+def test_reconciliation_covers_non_epl_and_ignores_llm_slot(
+    session: Session, fixed_prediction
+):
+    comp = Competition(
+        code="LALIGA",
+        name="La Liga",
+        country="Spain",
+        football_data_code="PD",
+    )
+    home = Team(slug="rm", name="Real Madrid", short_name="RMA", country="Spain")
+    away = Team(slug="fcb", name="Barcelona", short_name="BAR", country="Spain")
+    session.add_all([comp, home, away])
+    session.flush()
+    match = Match(
+        competition_id=comp.id,
+        season="2026/27",
+        kickoff_at=NOW + timedelta(minutes=20),
+        first_seen_at=NOW - timedelta(hours=2),
+        home_team_id=home.id,
+        away_team_id=away.id,
+        status=MatchStatus.SCHEDULED,
+        source_match_ids={},
+        coverage_flags=[],
+    )
+    session.add(match)
+    session.flush()
+    session.add(
+        DecisionLog(
+            match_id=match.id,
+            decision_slot_key=f"llm-assistant:exp:{match.id}:T-30m",
+            decision_at=NOW,
+            status="no_bet",
+            reason="llm abstained",
+            prediction_count=3,
+        )
+    )
+    session.flush()
+
+    summary = run_decision_reconciliation(session, now=NOW)
+
+    assert summary.reconciled == 1
+    assert summary.errors == 0
+    logs = session.scalars(select(DecisionLog).where(DecisionLog.match_id == match.id)).all()
+    assert len(logs) == 2

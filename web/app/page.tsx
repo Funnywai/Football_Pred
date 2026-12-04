@@ -20,7 +20,9 @@ export default async function DashboardPage({
   const data = await getDashboardData(day);
   const overview = data.overview.data;
   const generatedAt = overview?.generated_at ?? null;
-  const degraded = Object.values(data).some((result) => Boolean(result.error));
+  const degraded = Object.values(data).some(
+    (result) => typeof result === "object" && result !== null && Boolean(result.error),
+  );
 
   return (
     <div className="shell">

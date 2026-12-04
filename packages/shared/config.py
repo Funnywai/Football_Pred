@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     hkjc_queries_dir: Path = Path("packages/adapters/hkjc_queries")
     hkjc_query_version: str = "captured-2026-11"
     hkjc_result_semantics: HkjcResultSemantics = HkjcResultSemantics.UNVERIFIED
+    hkjc_secondary_markets: bool = False
+    worker_queues: str = "football,football-llm"
     llm_enabled: bool = False
     llm_mode: str = "assistant"
     llm_provider: str = "openai_compatible"

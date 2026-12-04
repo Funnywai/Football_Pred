@@ -31,12 +31,65 @@ from packages.llm.risk import (
     MAX_SINGLE_BET_FRACTION,
     apply_research_risk,
     llm_research_experiment,
+    record_assistant_calibration,
 )
 from packages.shared.time import ensure_utc, utc_now
 
-PROMPT_VERSION = "research-v2"
+PROMPT_VERSION = "research-v3"
 MIN_ACTIVE_FINDINGS = 2
-_DEFAULT_PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm" / "research"
+_DEFAULT_PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm" / "research_v3"
+
+
+def _role_slice(
+    agent_id: str,
+    packet: dict[str, Any],
+    allowed_refs: set[str],
+) -> tuple[dict[str, Any], set[str]]:
+    """Build a focused, un-anchored view of the packet for each specialist role."""
+    sliced: dict[str, Any] = {
+        "match": packet.get("match"),
+        "as_of": packet.get("as_of"),
+        "stage": packet.get("stage"),
+        "quality": packet.get("quality"),
+        "source_audit": packet.get("source_audit"),
+    }
+    evidence = packet.get("evidence") if isinstance(packet.get("evidence"), dict) else {}
+    if agent_id == "market_agent":
+        sliced["market"] = packet.get("market")
+        sliced["quantitative_model"] = packet.get("quantitative_model")
+        return sliced, set(allowed_refs)
+
+    role_refs = {ref for ref in allowed_refs if not ref.startswith("odds:")}
+    if agent_id == "availability_agent":
+        sliced["lineups"] = packet.get("lineups")
+        sliced["availability"] = packet.get("availability")
+        sliced["recent_matches_all"] = packet.get("recent_matches_all")
+    elif agent_id == "environment_agent":
+        sliced["schedule_context"] = packet.get("schedule_context")
+        sliced["recent_matches_all"] = packet.get("recent_matches_all")
+        if "weather" in evidence:
+            sliced["evidence"] = {"weather": evidence["weather"]}
+    elif agent_id == "form_agent":
+        sliced["recent_matches"] = packet.get("recent_matches")
+        sliced["recent_matches_all"] = packet.get("recent_matches_all")
+        sliced["schedule_context"] = packet.get("schedule_context")
+        sub = {k: evidence[k] for k in ("xg", "standings") if k in evidence}
+        if sub:
+            sliced["evidence"] = sub
+    elif agent_id == "tactical_agent":
+        sliced["lineups"] = packet.get("lineups")
+        if "xg" in evidence:
+            sliced["evidence"] = {"xg": evidence["xg"]}
+    elif agent_id == "news_agent":
+        sub = {k: evidence[k] for k in ("news", "standings") if k in evidence}
+        if sub:
+            sliced["evidence"] = sub
+    elif agent_id == "base_rate_agent":
+        sliced["recent_matches"] = packet.get("recent_matches")
+        sliced["recent_matches_all"] = packet.get("recent_matches_all")
+        if "standings" in evidence:
+            sliced["evidence"] = {"standings": evidence["standings"]}
+    return sliced, role_refs
 
 
 class ResearchAssistantError(RuntimeError):
@@ -221,17 +274,19 @@ def run_llm_research_assistant(
     # abandoned-job recovery use the database to decide whether this run exists.
     session.commit()
 
-    calls: dict[str, tuple[str, str]] = {}
+    calls: dict[str, tuple[str, str, set[str]]] = {}
     for agent_id, _name, _scope in ROLE_AGENTS:
         role_prompt = registry.get(f"{agent_id}").text
+        role_packet, role_refs = _role_slice(agent_id, packet, allowed_refs)
         calls[agent_id] = (
             system,
-            _role_user_prompt(role_prompt, packet, allowed_refs),
+            _role_user_prompt(role_prompt, role_packet, role_refs),
+            role_refs,
         )
 
     results: list[tuple[str, Any, str | None, int]] = []
     if max_workers <= 1:
-        for agent_id, (role_system, role_user) in calls.items():
+        for agent_id, (role_system, role_user, _role_refs) in calls.items():
             results.append(
                 _role_call(
                     provider,
@@ -250,7 +305,7 @@ def run_llm_research_assistant(
                     system=role_system,
                     user=role_user,
                 ): agent_id
-                for agent_id, (role_system, role_user) in calls.items()
+                for agent_id, (role_system, role_user, _role_refs) in calls.items()
             }
             for future in as_completed(futures):
                 results.append(future.result())
@@ -261,7 +316,8 @@ def run_llm_research_assistant(
         finding: ResearchFinding | None = None
         if error is None and response is not None:
             try:
-                finding = _parse_finding(agent_id, response, allowed_refs)
+                role_allowed = calls[agent_id][2]
+                finding = _parse_finding(agent_id, response, role_allowed)
             except Exception as exc:  # noqa: BLE001 - malformed role output is a finding
                 error = str(exc)
         if finding is None:
@@ -403,10 +459,38 @@ def run_llm_research_assistant(
             "odds": str(risk.odds) if risk.odds is not None else None,
             "paper_bet_id": str(risk.paper_bet_id) if risk.paper_bet_id else None,
             "bankroll": str(risk.bankroll) if risk.bankroll is not None else None,
+            "expected_value": (
+                str(risk.expected_value) if risk.expected_value is not None else None
+            ),
+            "kelly_fraction": (
+                str(risk.kelly_fraction) if risk.kelly_fraction is not None else None
+            ),
         }
         run.status = "bet" if risk.accepted else "no_bet"
+        record_assistant_calibration(
+            session,
+            experiment=experiment,
+            match=match,
+            packet=packet,
+            decision=decision,
+            stage=stage,
+            status=run.status,
+            reason=risk.reason,
+            paper_bet_id=risk.paper_bet_id,
+        )
     else:
         run.status = "abstained"
+        record_assistant_calibration(
+            session,
+            experiment=experiment,
+            match=match,
+            packet=packet,
+            decision=decision,
+            stage=stage,
+            status="no_bet",
+            reason=decision.abstain_reason or "main agent abstained",
+            paper_bet_id=None,
+        )
     session.flush()
     return _result(run, findings, decision, run.risk)
 

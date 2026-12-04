@@ -268,3 +268,78 @@ def test_collect_match_evidence_falls_back_to_fotmob_xg(monkeypatch):
     finally:
         session.close()
         engine.dispose()
+
+
+def test_rss_filter_avoids_stopword_false_positives_and_preserves_multi_feed_status():
+    from datetime import timedelta
+
+    class _FakeNews:
+        def fetch_feed(self, feed_url, source_name):
+            if "feed1" in feed_url:
+                raw = json.dumps(
+                    [
+                        {
+                            "title": "Everton striker fit for weekend",
+                            "summary": "Positive fitness update for Everton",
+                            "link": "https://example.com/1",
+                            "published_at": "2026-11-07T08:00:00+00:00",
+                        },
+                        {
+                            "title": "Manchester City win late",
+                            "summary": "City clinch three points",
+                            "link": "https://example.com/2",
+                            "published_at": "2026-11-07T08:00:00+00:00",
+                        },
+                        {
+                            "title": "Everton future preview leak",
+                            "summary": "Everton post-kickoff report",
+                            "link": "https://example.com/3",
+                            "published_at": "2026-11-08T12:00:00+00:00",
+                        },
+                    ]
+                )
+            else:
+                raw = json.dumps([])
+            return FetchResult(
+                source_name="rss",
+                source_url=feed_url,
+                fetched_at=KICKOFF - timedelta(hours=1),
+                http_status=200,
+                schema_version="rss-v1",
+                payload={"raw": raw},
+                payload_hash=hash_text(raw),
+                raw_text=raw,
+            )
+
+        def parse_feed(self, raw_text, source_name):
+            return [
+                type("Item", (), {**item, "published_at": datetime.fromisoformat(item["published_at"])})()
+                for item in json.loads(raw_text)
+            ]
+
+    engine, session = _session()
+    try:
+        match = _seed(session)
+        settings = Settings(
+            database_url="sqlite+pysqlite:///:memory:",
+            _env_file=None,
+            news_feed_urls="https://fixture.local/feed1,https://fixture.local/feed2",
+        )
+        status = collect_match_evidence(
+            session,
+            match,
+            AdapterBundle(news=_FakeNews()),
+            settings,
+            now=KICKOFF - timedelta(minutes=30),
+        )
+        assert status["news"] == "present"
+        news_record = (
+            session.query(EvidenceRecord)
+            .filter(EvidenceRecord.kind == "news")
+            .one()
+        )
+        titles = [item["title"] for item in news_record.payload["items"]]
+        assert titles == ["Everton striker fit for weekend"]
+    finally:
+        session.close()
+        engine.dispose()

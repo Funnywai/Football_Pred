@@ -1001,6 +1001,93 @@ def test_decision_probability_reads_the_latest_matching_prediction(session):
     assert _decision_probability(session, bet) == Decimal("0.550000")
 
 
+def test_decision_probability_isolates_by_experiment_model_version(session):
+    from packages.ledger.experiments import create_next_experiment
+
+    det_exp = create_next_experiment(
+        session,
+        label="v4-g3",
+        model_version="dc-elo-v4",
+        strategy_version="g3",
+        lane="deterministic",
+    )
+    llm_exp = create_next_experiment(
+        session,
+        label="llm-v3",
+        model_version="llm-assistant-v3",
+        strategy_version="llm-assistant-g2",
+        lane="llm",
+    )
+    match = _match(session)
+    decision_at = datetime(2026, 8, 15, 13, 30, tzinfo=UTC)
+    det_bet = PaperBet(
+        experiment_id=det_exp.id,
+        match_id=match.id,
+        market=MarketType.HAD,
+        line_key="0.0",
+        selection=Side.H,
+        odds_decimal=Decimal("2.00"),
+        stake=Decimal("10.00"),
+        bankroll_before=Decimal("10000.00"),
+        placed_at=decision_at,
+        status=BetStatus.PENDING,
+        analysis_run_key=f"dc-elo-v4:{match.id}:T-30m",
+        decision_slot_key=f"g3:{det_exp.id}:{match.id}:T-30m",
+        bet_intent_key=f"g3:{det_exp.id}:{match.id}:T-30m:HAD:0.0:H",
+        decision_at=decision_at,
+    )
+    llm_bet = PaperBet(
+        experiment_id=llm_exp.id,
+        match_id=match.id,
+        market=MarketType.HAD,
+        line_key="0.0",
+        selection=Side.H,
+        odds_decimal=Decimal("2.00"),
+        stake=Decimal("10.00"),
+        bankroll_before=Decimal("10000.00"),
+        placed_at=decision_at,
+        status=BetStatus.PENDING,
+        analysis_run_key=f"llm-assistant-v3:{match.id}:T-30m",
+        decision_slot_key=f"llm-assistant:{llm_exp.id}:{match.id}:T-30m",
+        bet_intent_key=f"llm-assistant:{llm_exp.id}:{match.id}:T-30m:HAD:0.0:H",
+        decision_at=decision_at,
+    )
+    session.add_all(
+        [
+            det_bet,
+            llm_bet,
+            ModelPrediction(
+                match_id=match.id,
+                market=MarketType.HAD,
+                line_key="0.0",
+                outcome=Side.H,
+                probability=Decimal("0.480000"),
+                score_distribution={},
+                return_distribution=None,
+                decision_at=decision_at,
+                model_version="dc-elo-v4",
+                analysis_run_key=f"dc-elo-v4:{match.id}:T-30m",
+            ),
+            ModelPrediction(
+                match_id=match.id,
+                market=MarketType.HAD,
+                line_key="0.0",
+                outcome=Side.H,
+                probability=Decimal("0.580000"),
+                score_distribution={},
+                return_distribution=None,
+                decision_at=decision_at,
+                model_version="llm-assistant-v3",
+                analysis_run_key=f"llm-assistant-v3:{match.id}:T-30m",
+            ),
+        ]
+    )
+    session.flush()
+
+    assert _decision_probability(session, det_bet) == Decimal("0.480000")
+    assert _decision_probability(session, llm_bet) == Decimal("0.580000")
+
+
 def test_run_decision_reconciliation_logs_a_scheduled_epl_match(monkeypatch):
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",

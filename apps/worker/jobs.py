@@ -22,6 +22,7 @@ from packages.adapters.hkjc import HkjcAdapter, HkjcMatchResult
 from packages.db.models import (
     Availability,
     Competition,
+    LedgerExperiment,
     Lineup,
     MarketLine,
     Match,
@@ -477,6 +478,47 @@ def ingest_trigger_odds(
     }
 
 
+def ingest_secondary_markets(
+    session: Session,
+    match: Match,
+    trigger: str,
+    adapters: AdapterBundle,
+    *,
+    now: datetime | None = None,
+    markets: tuple[MarketType, ...] = (MarketType.HDC, MarketType.HIL),
+) -> dict[str, str]:
+    """Best-effort ingestion for HDC and HIL secondary HKJC markets."""
+    snapshot_kind = TRIGGER_SNAPSHOT_KINDS[trigger]
+    snapshot_at = ensure_utc(now or utc_now())
+    if snapshot_at >= ensure_utc(match.kickoff_at):
+        return {market.value: "after_kickoff" for market in markets}
+    if (match.source_match_ids or {}).get("hkjc") is None or adapters.hkjc is None:
+        return {market.value: "link_missing" for market in markets}
+
+    pipeline = IngestPipeline(session, adapters)
+    statuses: dict[str, str] = {}
+    for market in markets:
+        try:
+            with session.begin_nested():
+                _snap, lines = pipeline.ingest_hkjc_odds(
+                    match,
+                    market,
+                    snapshot_kind,
+                    snapshot_at,
+                    run_id=uuid.uuid4().hex,
+                )
+            statuses[market.value] = "ingested" if lines else "no_offer"
+        except Exception as exc:  # noqa: BLE001 - secondary markets never block HAD
+            logger.debug(
+                "secondary market %s ingest skipped for %s: %s",
+                market.value,
+                match.id,
+                exc,
+            )
+            statuses[market.value] = "skipped"
+    return statuses
+
+
 def run_match_trigger(match_id: str, trigger: str) -> dict[str, object]:
     _ = trigger_action(trigger)
     settings = get_settings()
@@ -486,13 +528,21 @@ def run_match_trigger(match_id: str, trigger: str) -> dict[str, object]:
         match = session.get(Match, uuid.UUID(match_id))
         if match is None:
             raise ValueError(f"unknown match {match_id}")
+        adapters = build_adapters(settings)
         try:
             result = ingest_trigger_odds(
                 session,
                 match,
                 trigger,
-                build_adapters(settings),
+                adapters,
             )
+            if settings.hkjc_secondary_markets and result["status"] in {"ingested", "no_offer"}:
+                result["secondary_markets"] = ingest_secondary_markets(
+                    session,
+                    match,
+                    trigger,
+                    adapters,
+                )
         except Exception:
             session.commit()
             raise
@@ -724,6 +774,11 @@ def run_lineup_check(match_id: str, trigger: str) -> dict[str, str]:
 
         try:
             odds_result = ingest_trigger_odds(session, match, trigger, adapters)
+            if settings.hkjc_secondary_markets and odds_result["status"] in {
+                "ingested",
+                "no_offer",
+            }:
+                _ = ingest_secondary_markets(session, match, trigger, adapters)
         except AdapterError:
             _ = decide_match(session, match, None, now=utc_now())
             session.commit()
@@ -932,15 +987,40 @@ def _closing_odds(
 
 
 def _decision_probability(session: Session, bet: PaperBet) -> Decimal | None:
+    if bet.analysis_run_key:
+        exact = session.execute(
+            select(ModelPrediction.probability)
+            .where(
+                ModelPrediction.analysis_run_key == bet.analysis_run_key,
+                ModelPrediction.match_id == bet.match_id,
+                ModelPrediction.market == bet.market,
+                ModelPrediction.line_key == bet.line_key,
+                ModelPrediction.outcome == bet.selection,
+            )
+            .order_by(ModelPrediction.decision_at.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if exact is not None:
+            return Decimal(str(exact))
+
+    conditions = [
+        ModelPrediction.match_id == bet.match_id,
+        ModelPrediction.market == bet.market,
+        ModelPrediction.line_key == bet.line_key,
+        ModelPrediction.outcome == bet.selection,
+        ModelPrediction.decision_at <= bet.decision_at,
+    ]
+    if bet.experiment_id is not None:
+        exp_model = session.scalar(
+            select(LedgerExperiment.model_version).where(
+                LedgerExperiment.id == bet.experiment_id
+            )
+        )
+        if exp_model:
+            conditions.append(ModelPrediction.model_version == exp_model)
     row = session.execute(
         select(ModelPrediction.probability)
-        .where(
-            ModelPrediction.match_id == bet.match_id,
-            ModelPrediction.market == bet.market,
-            ModelPrediction.line_key == bet.line_key,
-            ModelPrediction.outcome == bet.selection,
-            ModelPrediction.decision_at <= bet.decision_at,
-        )
+        .where(*conditions)
         .order_by(ModelPrediction.decision_at.desc())
         .limit(1)
     ).scalar_one_or_none()

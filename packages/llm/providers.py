@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -84,6 +85,17 @@ class OpenAICompatibleProvider:
         self.max_tokens = max_tokens
         self.timeout_seconds = timeout_seconds
         self.session_id = session_id or f"football-llm-{uuid.uuid4()}"
+        self._thread_local = threading.local()
+
+    def _client(self) -> httpx.Client:
+        client = getattr(self._thread_local, "client", None)
+        if client is None or client.is_closed:
+            client = httpx.Client(
+                timeout=self.timeout_seconds,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+            self._thread_local.client = client
+        return client
 
     def _payload(
         self, system: str, user: str, *, max_tokens: int | None = None
@@ -144,22 +156,22 @@ class OpenAICompatibleProvider:
             "x-opencode-session": self.session_id,
         }
         budget = self.max_tokens if max_tokens is None else max_tokens
-        with httpx.Client(timeout=self.timeout_seconds) as client:
-            response = self._post(
-                client,
-                endpoint,
-                headers,
-                self._payload(system, user, max_tokens=budget),
+        client = self._client()
+        response = self._post(
+            client,
+            endpoint,
+            headers,
+            self._payload(system, user, max_tokens=budget),
+        )
+        if response.status_code == 400:
+            payload = self._payload(system, user, max_tokens=budget)
+            payload.pop("response_format", None)
+            response = self._post(client, endpoint, headers, payload)
+        if response.status_code >= 400:
+            raise LlmProviderError(
+                f"LLM provider HTTP {response.status_code}: {response.text[:500]}"
             )
-            if response.status_code == 400:
-                payload = self._payload(system, user, max_tokens=budget)
-                payload.pop("response_format", None)
-                response = self._post(client, endpoint, headers, payload)
-            if response.status_code >= 400:
-                raise LlmProviderError(
-                    f"LLM provider HTTP {response.status_code}: {response.text[:500]}"
-                )
-            body = response.json()
+        body = response.json()
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LlmProviderError("LLM provider returned no choices")

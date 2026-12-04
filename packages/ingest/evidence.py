@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from packages.adapters.base import (
@@ -17,15 +19,63 @@ from packages.adapters.base import (
 )
 from packages.adapters.fotmob import FotMobAdapter
 from packages.db.models import Competition, EvidenceRecord, Match, Team
+from packages.domain.enums import MatchStatus
 from packages.ingest.pipeline import AdapterBundle
 from packages.ingest.venues import venue_for_team
 from packages.shared.config import Settings
 from packages.shared.time import ensure_utc, utc_now
 
-NEWS_FILTER_TERMS = 3
+NEWS_FILTER_TERMS = 4
 _XG_ATTEMPTS = 2
 _XG_RETRY_SECONDS = 1.0
 _FOTMOB_XG_LIMITER_SECONDS = 5.0
+_NEWS_MAX_AGE = timedelta(days=7)
+_NEWS_MAX_ITEMS_PER_FEED = 10
+_NEWS_MAX_SUMMARY_CHARS = 400
+_UNDERSTAT_LEAGUES = frozenset({"EPL", "LALIGA", "BUNDESLIGA", "SERIEA", "LIGUE1"})
+_STOPWORD_TOKENS = frozenset(
+    {
+        "fc",
+        "cf",
+        "sc",
+        "ac",
+        "as",
+        "ss",
+        "sv",
+        "afc",
+        "vfl",
+        "vfb",
+        "fsv",
+        "city",
+        "united",
+        "real",
+        "villa",
+        "club",
+        "town",
+        "sporting",
+        "athletic",
+        "atletico",
+        "athletico",
+        "inter",
+        "racing",
+        "palace",
+        "west",
+        "east",
+        "north",
+        "south",
+        "saint",
+        "olympique",
+        "dynamo",
+        "union",
+        "hotspur",
+        "wanderers",
+        "rovers",
+        "albion",
+        "county",
+        "forest",
+    }
+)
+_TEAM_SUFFIXES = frozenset({"fc", "cf", "sc", "ac", "as", "ss", "sv", "afc", "rb"})
 
 logger = logging.getLogger(__name__)
 
@@ -76,18 +126,59 @@ def _team_terms(*teams: Team) -> set[str]:
     terms: set[str] = set()
     for team in teams:
         for value in (team.name, team.short_name):
-            if value:
-                terms.update(
-                    part.lower()
-                    for part in value.split()
-                    if len(part) >= NEWS_FILTER_TERMS
-                )
+            if not value:
+                continue
+            parts = [part.lower() for part in re.findall(r"[0-9A-Za-zÀ-ÿ]+", value)]
+            stripped = [part for part in parts if part not in _TEAM_SUFFIXES]
+            if len(stripped) >= 2:
+                terms.add(" ".join(stripped))
+            elif len(parts) >= 2:
+                terms.add(" ".join(parts))
+            for part in parts:
+                if len(part) >= NEWS_FILTER_TERMS and part not in _STOPWORD_TOKENS:
+                    terms.add(part)
+            if len(parts) == 1 and len(parts[0]) >= 3 and parts[0] not in _STOPWORD_TOKENS:
+                terms.add(parts[0])
     return terms
 
 
 def _matches_team(text: str, terms: set[str]) -> bool:
+    if not terms:
+        return False
     lowered = text.lower()
-    return any(term in lowered for term in terms)
+    for term in terms:
+        if re.search(rf"(?<!\w){re.escape(term)}(?!\w)", lowered):
+            return True
+    return False
+
+
+def _domestic_leagues_for_teams(
+    session: Session,
+    *,
+    home_team_id: uuid.UUID,
+    away_team_id: uuid.UUID,
+    as_of: datetime,
+) -> list[str]:
+    rows = session.execute(
+        select(Competition.code, Match.home_team_id, Match.away_team_id)
+        .join(Competition, Competition.id == Match.competition_id)
+        .where(
+            Competition.code.in_(_UNDERSTAT_LEAGUES),
+            Match.status == MatchStatus.FINISHED,
+            Match.kickoff_at < as_of,
+            or_(
+                Match.home_team_id.in_((home_team_id, away_team_id)),
+                Match.away_team_id.in_((home_team_id, away_team_id)),
+            ),
+        )
+        .order_by(Match.kickoff_at.desc())
+        .limit(20)
+    ).all()
+    leagues: list[str] = []
+    for code, _hid, _aid in rows:
+        if code not in leagues:
+            leagues.append(code)
+    return leagues
 
 
 def _fotmob_xg_fallback(
@@ -161,34 +252,64 @@ def collect_match_evidence(
     terms = _team_terms(home, away)
     status: dict[str, str] = {}
     pending: list[PendingRecord] = []
+    domestic_leagues: list[str] = []
+    if competition_code not in _UNDERSTAT_LEAGUES:
+        domestic_leagues = _domestic_leagues_for_teams(
+            session,
+            home_team_id=match.home_team_id,
+            away_team_id=match.away_team_id,
+            as_of=current,
+        )
     session.commit()
 
     if adapters.news is not None and settings.news_feed_urls.strip():
+        total_news_selected = 0
+        news_errors: list[str] = []
         for feed_url in (part.strip() for part in settings.news_feed_urls.split(",")):
             if not feed_url:
                 continue
             try:
                 fetched = adapters.news.fetch_feed(feed_url, "rss")
                 items = adapters.news.parse_feed(fetched.raw_text, "rss")
-                selected = [
-                    {
-                        "title": item.title,
-                        "summary": item.summary,
-                        "link": item.link,
-                        "published_at": item.published_at.isoformat()
-                        if item.published_at
-                        else None,
-                    }
-                    for item in items
-                    if _matches_team(f"{item.title} {item.summary}", terms)
-                ]
+                candidates = []
+                for item in items:
+                    if item.published_at is not None:
+                        pub_utc = ensure_utc(item.published_at)
+                        if pub_utc > current or current - pub_utc > _NEWS_MAX_AGE:
+                            continue
+                    if not _matches_team(f"{item.title} {item.summary}", terms):
+                        continue
+                    summary_text = (item.summary or "").strip()
+                    if len(summary_text) > _NEWS_MAX_SUMMARY_CHARS:
+                        summary_text = summary_text[: _NEWS_MAX_SUMMARY_CHARS - 3].rstrip() + "..."
+                    candidates.append(
+                        (
+                            ensure_utc(item.published_at) if item.published_at else current,
+                            {
+                                "title": item.title,
+                                "summary": summary_text,
+                                "link": item.link,
+                                "published_at": item.published_at.isoformat()
+                                if item.published_at
+                                else None,
+                            },
+                        )
+                    )
+                candidates.sort(key=lambda pair: pair[0], reverse=True)
+                selected = [entry for _ts, entry in candidates[:_NEWS_MAX_ITEMS_PER_FEED]]
                 if selected:
+                    total_news_selected += len(selected)
                     pending.append(
                         ("news", "rss", feed_url, {"items": selected})
                     )
-                status["news"] = "present" if selected else "missing"
             except AdapterError as exc:
-                status["news"] = f"error:{exc}"
+                news_errors.append(str(exc))
+        if total_news_selected > 0:
+            status["news"] = "present"
+        elif news_errors:
+            status["news"] = f"error:{news_errors[0]}"
+        else:
+            status["news"] = "missing"
     else:
         status["news"] = "missing"
 
@@ -229,54 +350,66 @@ def collect_match_evidence(
     else:
         status["standings"] = "missing"
 
-    if adapters.understat is not None and competition_code in {
-        "EPL",
-        "LALIGA",
-        "BUNDESLIGA",
-        "SERIEA",
-        "LIGUE1",
-    }:
+    target_xg_leagues = (
+        [competition_code]
+        if competition_code in _UNDERSTAT_LEAGUES
+        else domestic_leagues
+    )
+    if adapters.understat is not None and target_xg_leagues:
         last_error: Exception | None = None
-        for attempt in range(1, _XG_ATTEMPTS + 1):
-            try:
-                fetched = adapters.understat.fetch_league(
-                    competition_code, season_year
-                )
-                rows = adapters.understat.parse_team_seasons(fetched.raw_text)
-                relevant = [
-                    {
-                        "team": row.team_name,
-                        "matches": row.matches,
-                        "goals": row.goals,
-                        "xg": str(row.xg),
-                        "xga": str(row.xga),
-                        "npxg": str(row.npxg),
-                        "ppda": str(row.ppda),
-                        "deep": row.deep,
-                    }
-                    for row in rows
-                    if _matches_team(row.team_name, terms)
-                ]
-                if relevant:
-                    pending.append(
-                        ("xg", "understat", fetched.source_url, {"teams": relevant})
+        relevant_all: list[dict[str, Any]] = []
+        seen_teams: set[str] = set()
+        xg_source_url: str | None = None
+        for league_code in target_xg_leagues:
+            league_error: Exception | None = None
+            for attempt in range(1, _XG_ATTEMPTS + 1):
+                try:
+                    fetched = adapters.understat.fetch_league(
+                        league_code, season_year
                     )
-                status["xg"] = "present" if relevant else "missing"
-                last_error = None
-                break
-            except (AdapterError, ValueError) as exc:
-                last_error = exc
-                logger.warning(
-                    "understat xG attempt %s/%s failed for %s: %s",
-                    attempt,
-                    _XG_ATTEMPTS,
-                    competition_code,
-                    exc,
-                )
-                if isinstance(exc, AdapterSchemaError):
+                    rows = adapters.understat.parse_team_seasons(fetched.raw_text)
+                    xg_source_url = xg_source_url or fetched.source_url
+                    for row in rows:
+                        if _matches_team(row.team_name, terms) and row.team_name not in seen_teams:
+                            seen_teams.add(row.team_name)
+                            relevant_all.append(
+                                {
+                                    "team": row.team_name,
+                                    "competition": league_code,
+                                    "matches": row.matches,
+                                    "goals": row.goals,
+                                    "xg": str(row.xg),
+                                    "xga": str(row.xga),
+                                    "npxg": str(row.npxg),
+                                    "ppda": str(row.ppda),
+                                    "deep": row.deep,
+                                }
+                            )
+                    league_error = None
                     break
-                if attempt < _XG_ATTEMPTS:
-                    time.sleep(_XG_RETRY_SECONDS)
+                except (AdapterError, ValueError) as exc:
+                    league_error = exc
+                    logger.warning(
+                        "understat xG attempt %s/%s failed for %s: %s",
+                        attempt,
+                        _XG_ATTEMPTS,
+                        league_code,
+                        exc,
+                    )
+                    if isinstance(exc, AdapterSchemaError):
+                        break
+                    if attempt < _XG_ATTEMPTS:
+                        time.sleep(_XG_RETRY_SECONDS)
+            if league_error is not None:
+                last_error = league_error
+        if relevant_all:
+            pending.append(
+                ("xg", "understat", xg_source_url, {"teams": relevant_all})
+            )
+            status["xg"] = "present"
+            last_error = None
+        else:
+            status["xg"] = "missing"
         if last_error is not None:
             fallback = _fotmob_xg_fallback(
                 match_id=match_id,
