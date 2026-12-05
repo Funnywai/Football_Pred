@@ -4,6 +4,7 @@ import {
   formatFixed,
   formatNumber,
   formatSignedPercent,
+  formatSignedRatioPercent,
 } from "@/lib/format";
 import { extractCalibrationBins } from "@/lib/calibration";
 import type { EndpointResult } from "@/lib/api";
@@ -252,7 +253,7 @@ function MetricsPanel({ metrics }: { metrics: CalibrationMetric[] }) {
                             : ""
                       }`}
                     >
-                      {formatSignedPercent(roi)}
+                      {formatSignedRatioPercent(roi)}
                     </td>
                     <td className="num">{formatSignedPercent(metric.clv)}</td>
                     <td className="num">{binCount > 0 ? formatNumber(binCount) : "—"}</td>

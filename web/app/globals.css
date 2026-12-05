@@ -1053,15 +1053,6 @@ th.num {
   font-weight: 500;
 }
 
-.prob__odds {
-  display: flex;
-  gap: 11px;
-  color: var(--text-faint);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  white-space: nowrap;
-}
-
 /* Triplet */
 
 .triplet {

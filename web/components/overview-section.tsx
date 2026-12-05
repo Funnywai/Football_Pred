@@ -9,7 +9,7 @@ import {
   formatMoney,
   formatNumber,
   formatPercent,
-  formatSignedPercent,
+  formatSignedRatioPercent,
   hktDateKey,
 } from "@/lib/format";
 import type { EndpointResult } from "@/lib/api";
@@ -154,7 +154,7 @@ export function OverviewSection({
             />
             <Kpi
               label="ROI"
-              value={formatSignedPercent(roi)}
+              value={formatSignedRatioPercent(roi)}
               tone={roi === null ? "muted" : roi > 0 ? "positive" : roi < 0 ? "negative" : "neutral"}
               hint={`${formatMoney(data.ledger?.total_stake, currency)} staked`}
             />
@@ -195,7 +195,7 @@ export function OverviewSection({
               />
               <Kpi
                 label="ROI"
-                value={formatSignedPercent(v2Roi)}
+                value={formatSignedRatioPercent(v2Roi)}
                 tone={v2Roi === null ? "muted" : v2Roi > 0 ? "positive" : v2Roi < 0 ? "negative" : "neutral"}
                 hint={`${formatMoney(v2?.ledger?.total_stake, v2Currency)} staked`}
               />

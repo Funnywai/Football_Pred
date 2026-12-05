@@ -138,7 +138,7 @@ def build_scheduler(
     )
     scheduler.add_job(
         lambda: _enqueue_settlement_scan(resolved),
-        IntervalTrigger(hours=6, timezone=HONG_KONG_TIMEZONE),
+        IntervalTrigger(minutes=15, timezone=HONG_KONG_TIMEZONE),
         id="settlement-scan",
         replace_existing=True,
         max_instances=1,

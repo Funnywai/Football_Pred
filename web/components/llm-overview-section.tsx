@@ -9,7 +9,7 @@ import {
   formatMoney,
   formatNumber,
   formatPercent,
-  formatSignedPercent,
+  formatSignedRatioPercent,
   hktDateKey,
 } from "@/lib/format";
 import type { LlmStatus } from "@/lib/llm-types";
@@ -151,7 +151,7 @@ export function LlmOverviewSection({
             />
             <LlmKpi
               label="ROI"
-              value={formatSignedPercent(roi)}
+              value={formatSignedRatioPercent(roi)}
               tone={
                 roi === null
                   ? "muted"

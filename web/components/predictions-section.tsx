@@ -20,11 +20,6 @@ import { CopyTableButton } from "./copy-table-button";
 import { DataWarning, EmptyState, MatchCell, Panel, SectionHeader, StatusTag } from "./ui";
 import { TableFrame } from "./table-frame";
 
-function fairOddsFromPercent(percent: number | null): string {
-  if (percent === null || percent <= 0) return "—";
-  return formatOdds(100 / percent);
-}
-
 function shortModelLabel(
   rows: Prediction[],
   fallback: string,
@@ -64,11 +59,6 @@ function ProbabilityCell({
         <span>
           <b>A</b> {percents.A === null ? "—" : `${formatNumber(percents.A, 1)}%`}
         </span>
-      </div>
-      <div className="prob__odds" title="Implied fair decimal odds (1 / p)">
-        <span>{fairOddsFromPercent(percents.H)}</span>
-        <span>{fairOddsFromPercent(percents.D)}</span>
-        <span>{fairOddsFromPercent(percents.A)}</span>
       </div>
     </div>
   );
@@ -240,8 +230,8 @@ export function PredictionsSection({
                   <th scope="col">Match</th>
                   <th scope="col">Kickoff (HKT)</th>
                   <th scope="col">Result</th>
-                  <th scope="col">{primaryLabel} Prob / 1/p</th>
-                  <th scope="col">{challengerLabel} Prob / 1/p</th>
+                  <th scope="col">{primaryLabel} Prob</th>
+                  <th scope="col">{challengerLabel} Prob</th>
                   <th scope="col">Odds</th>
                   <th scope="col">EV {primaryLabel}</th>
                   <th scope="col">{primaryLabel} Decision</th>
