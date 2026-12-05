@@ -14,6 +14,9 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   turbopack: { root },
+  experimental: {
+    agentUpgrade: "security",
+  },
 };
 
 export default nextConfig;
