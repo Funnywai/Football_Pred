@@ -11,7 +11,7 @@ import {
   formatNumber,
   formatOdds,
   formatSignedMoney,
-  formatSignedPercent,
+  formatSignedRatioPercent,
   hktDateKey,
   profitTone,
   statusTone,
@@ -424,7 +424,7 @@ export function LedgerSection({
                           <span className="subline">payout {formatMoney(bet.payout, currency)}</span>
                         ) : null}
                       </td>
-                      <td className="num">{formatSignedPercent(bet.clv)}</td>
+                      <td className="num">{formatSignedRatioPercent(bet.clv)}</td>
                       <td className="num">{formatFixed(bet.brier, 3)}</td>
                       <td>
                         <span className="mono cell-model">{bet.model_version ?? "—"}</span>
