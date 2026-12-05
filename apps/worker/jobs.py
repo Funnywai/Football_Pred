@@ -763,11 +763,17 @@ def run_lineup_check(match_id: str, trigger: str) -> dict[str, str]:
         is_decision_trigger = trigger == LINEUP_RECHECK_TRIGGER
         try:
             status = check_lineup(session, match, trigger, adapters)
-        except AdapterError:
-            if is_decision_trigger:
-                _ = decide_match(session, match, None, now=utc_now())
-                session.commit()
-            raise
+        except AdapterError as exc:
+            if not is_decision_trigger:
+                raise
+            logger.warning(
+                "lineup check failed for %s at %s (%s); continuing T-30m decision with unconfirmed lineup",
+                match_id,
+                trigger,
+                exc,
+            )
+            _set_lineup_flag(match, confirmed=False)
+            status = "unavailable"
         result = {"match_id": match_id, "trigger": trigger, "lineup": status}
         if not is_decision_trigger:
             return result

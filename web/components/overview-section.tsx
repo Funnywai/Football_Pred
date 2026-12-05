@@ -1,3 +1,7 @@
+"use client";
+
+import { useMemo, useState } from "react";
+
 import {
   asNumber,
   formatDateTime,
@@ -6,10 +10,12 @@ import {
   formatNumber,
   formatPercent,
   formatSignedPercent,
+  hktDateKey,
 } from "@/lib/format";
 import type { EndpointResult } from "@/lib/api";
 import type { ChallengerSummary, Overview } from "@/lib/types";
 
+import { DayNavigator } from "./day-navigator";
 import {
   DataWarning,
   EmptyState,
@@ -63,7 +69,35 @@ export function OverviewSection({
       : Math.abs(drawdown) <= 1
         ? formatPercent(drawdown)
         : formatMoney(drawdown, currency);
-  const fixtures = Array.isArray(data?.next_fixtures) ? data.next_fixtures : [];
+  const allFixtures = useMemo(
+    () => (Array.isArray(data?.next_fixtures) ? data.next_fixtures : []),
+    [data],
+  );
+  const dayKeys = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          allFixtures
+            .map((fixture) => hktDateKey(fixture.kickoff_at))
+            .filter((key): key is string => Boolean(key)),
+        ),
+      ).sort(),
+    [allFixtures],
+  );
+  const [dayIndex, setDayIndex] = useState(0);
+  const [fixtureQuery, setFixtureQuery] = useState("");
+  const safeDayIndex = dayKeys.length === 0 ? 0 : Math.min(dayIndex, dayKeys.length - 1);
+  const selectedDay = dayKeys[safeDayIndex] ?? null;
+  const fixtures = useMemo(() => {
+    const needle = fixtureQuery.trim().toLowerCase();
+    return allFixtures.filter((fixture) => {
+      if (selectedDay && hktDateKey(fixture.kickoff_at) !== selectedDay) return false;
+      if (!needle) return true;
+      return [fixture.home_team, fixture.away_team, fixture.competition, fixture.status]
+        .filter(Boolean)
+        .some((value) => String(value).toLowerCase().includes(needle));
+    });
+  }, [allFixtures, fixtureQuery, selectedDay]);
   const sources = Array.isArray(data?.latest_sources) ? data.latest_sources : [];
   const v2Currency = v2?.bankroll?.currency?.trim() || "HKD";
   const v2Roi = asNumber(v2?.ledger?.roi);
@@ -184,12 +218,42 @@ export function OverviewSection({
             <Panel
               title="Next fixtures"
               kicker="Schedule"
-              meta={`${fixtures.length} listed`}
+              meta={`${fixtures.length} / ${allFixtures.length} listed`}
               className="overview-grid__fixtures"
               bodyClassName="panel__body--flush"
             >
+              <div className="ledger-toolbar">
+                <label className="ledger-search">
+                  <span className="ledger-search__label">Search fixtures</span>
+                  <input
+                    className="ledger-search__input"
+                    type="search"
+                    value={fixtureQuery}
+                    onChange={(event) => {
+                      setFixtureQuery(event.target.value);
+                      setDayIndex(0);
+                    }}
+                    placeholder="Team, competition or status"
+                  />
+                </label>
+                <DayNavigator
+                  dayKey={selectedDay}
+                  dayIndex={safeDayIndex}
+                  dayCount={dayKeys.length}
+                  onFirst={() => setDayIndex(0)}
+                  onPrevious={() => setDayIndex((current) => Math.max(0, current - 1))}
+                  onNext={() =>
+                    setDayIndex((current) => Math.min(dayKeys.length - 1, current + 1))
+                  }
+                  direction="ascending"
+                />
+              </div>
               {fixtures.length === 0 ? (
-                <EmptyState>No upcoming fixtures in this snapshot.</EmptyState>
+                <EmptyState>
+                  {fixtureQuery.trim()
+                    ? "No fixtures match this search on the selected day."
+                    : "No upcoming fixtures in this snapshot."}
+                </EmptyState>
               ) : (
                 <TableFrame label="Upcoming fixtures">
                   <table className="table--fixtures">

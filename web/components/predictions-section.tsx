@@ -20,6 +20,20 @@ import { CopyTableButton } from "./copy-table-button";
 import { DataWarning, EmptyState, MatchCell, Panel, SectionHeader, StatusTag } from "./ui";
 import { TableFrame } from "./table-frame";
 
+function fairOddsFromPercent(percent: number | null): string {
+  if (percent === null || percent <= 0) return "—";
+  return formatOdds(100 / percent);
+}
+
+function shortModelLabel(
+  rows: Prediction[],
+  fallback: string,
+): string {
+  const version = rows.find((row) => row.model_version?.trim())?.model_version?.trim();
+  if (!version) return fallback;
+  return version.replace(/^dc-elo-/i, "");
+}
+
 function ProbabilityCell({
   probabilities,
 }: {
@@ -50,6 +64,11 @@ function ProbabilityCell({
         <span>
           <b>A</b> {percents.A === null ? "—" : `${formatNumber(percents.A, 1)}%`}
         </span>
+      </div>
+      <div className="prob__odds" title="Implied fair decimal odds (1 / p)">
+        <span>{fairOddsFromPercent(percents.H)}</span>
+        <span>{fairOddsFromPercent(percents.D)}</span>
+        <span>{fairOddsFromPercent(percents.A)}</span>
       </div>
     </div>
   );
@@ -158,6 +177,8 @@ export function PredictionsSection({
   const dayIndex = days.findIndex((item) => item.date === selectedDay);
   const currentIndex = dayIndex < 0 ? 0 : dayIndex;
   const visiblePredictions = sorted;
+  const primaryLabel = shortModelLabel(predictions, "v4");
+  const challengerLabel = shortModelLabel(v2Rows, "v4-pure");
   const copyText =
     visiblePredictions.length > 0 ? buildPredictionsTsv(visiblePredictions) : "";
   const goToDay = (index: number) => {
@@ -219,14 +240,13 @@ export function PredictionsSection({
                   <th scope="col">Match</th>
                   <th scope="col">Kickoff (HKT)</th>
                   <th scope="col">Result</th>
-                  <th scope="col">Model probability</th>
+                  <th scope="col">{primaryLabel} Prob / 1/p</th>
+                  <th scope="col">{challengerLabel} Prob / 1/p</th>
                   <th scope="col">Odds</th>
-                  <th scope="col">EV Primary</th>
-                  <th scope="col">Primary</th>
-                  <th scope="col">Decision</th>
-                  <th scope="col">EV Challenger</th>
-                  <th scope="col">Challenger</th>
-                  <th scope="col">Decision</th>
+                  <th scope="col">EV {primaryLabel}</th>
+                  <th scope="col">{primaryLabel} Decision</th>
+                  <th scope="col">EV {challengerLabel}</th>
+                  <th scope="col">{challengerLabel} Decision</th>
                 </tr>
               </thead>
               <tbody>
@@ -256,6 +276,9 @@ export function PredictionsSection({
                       <ProbabilityCell probabilities={prediction.probabilities} />
                     </td>
                     <td>
+                      <ProbabilityCell probabilities={v2?.probabilities} />
+                    </td>
+                    <td>
                       <Triplet
                         values={[prediction.odds?.H, prediction.odds?.D, prediction.odds?.A]}
                         format={formatOdds}
@@ -269,9 +292,6 @@ export function PredictionsSection({
                       />
                     </td>
                     <td>
-                      <span className="mono cell-model">{prediction.model_version ?? "—"}</span>
-                    </td>
-                    <td>
                       <StatusTag status={prediction.decision_status} />
                     </td>
                     <td>
@@ -280,9 +300,6 @@ export function PredictionsSection({
                         format={formatSignedRatioPercent}
                         toneBySign
                       />
-                    </td>
-                    <td>
-                      <span className="mono cell-model">{v2?.model_version ?? "—"}</span>
                     </td>
                     <td>
                       {v2 ? <StatusTag status={v2.decision_status} /> : <span className="text-muted">—</span>}

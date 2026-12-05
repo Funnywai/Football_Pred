@@ -1328,7 +1328,7 @@ def test_t30_odds_adapter_error_keeps_failed_run_and_log(monkeypatch):
     engine.dispose()
 
 
-def test_t30_lineup_adapter_error_still_writes_a_log(monkeypatch):
+def test_t30_lineup_adapter_error_falls_back_and_still_decides(monkeypatch):
     engine, factory = _worker_runtime(
         monkeypatch,
         fotmob=_FailingFotMob(),
@@ -1339,12 +1339,17 @@ def test_t30_lineup_adapter_error_still_writes_a_log(monkeypatch):
         source_match_ids={"fotmob": "123", "hkjc": "50079081"},
     )
 
-    with pytest.raises(AdapterHTTPError, match="fotmob unavailable"):
-        run_lineup_check(match_id, "T-30m")
+    result = run_lineup_check(match_id, "T-30m")
 
+    assert result["lineup"] == "unavailable"
+    assert result["odds"] == "ingested"
     with factory() as verify:
+        match = verify.get(Match, uuid.UUID(match_id))
+        assert match is not None
+        assert "lineup_unconfirmed" in (match.coverage_flags or [])
+        assert verify.query(OddsSnapshot).count() == 1
         log = verify.query(DecisionLog).one()
-        assert log.status == "skipped"
+        assert log.snapshot_id is not None
     engine.dispose()
 
 

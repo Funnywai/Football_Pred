@@ -45,7 +45,7 @@ MAX_RESULTS_PAGES = 50
 
 _UNKNOWN_STATUS = "UNKNOWN"
 _MIN_BETTABLE_ODDS = Decimal(1)
-_DEFAULT_LIMITER = MinIntervalRateLimiter(60.0)
+_DEFAULT_LIMITER = MinIntervalRateLimiter(2.0)
 _DEFAULT_RESULTS_LIMITER = MinIntervalRateLimiter(2.0)
 _OFFER_TRUE = frozenset({"offer"})
 _OFFER_FALSE = frozenset({"nooffer", "tempnotoffer"})

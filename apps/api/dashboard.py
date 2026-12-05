@@ -239,7 +239,7 @@ def overview(request: Request, session: SessionDep) -> dict[str, Any]:
             Match.kickoff_at >= now,
         )
         .order_by(Match.kickoff_at.asc(), Match.id.asc())
-        .limit(8),
+        .limit(200),
     )
 
     calibration_rows = _safe_all(

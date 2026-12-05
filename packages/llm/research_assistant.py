@@ -78,8 +78,11 @@ def _role_slice(
             sliced["evidence"] = sub
     elif agent_id == "tactical_agent":
         sliced["lineups"] = packet.get("lineups")
-        if "xg" in evidence:
-            sliced["evidence"] = {"xg": evidence["xg"]}
+        sliced["recent_matches"] = packet.get("recent_matches")
+        sliced["recent_matches_all"] = packet.get("recent_matches_all")
+        sub = {k: evidence[k] for k in ("xg", "standings") if k in evidence}
+        if sub:
+            sliced["evidence"] = sub
     elif agent_id == "news_agent":
         sub = {k: evidence[k] for k in ("news", "standings") if k in evidence}
         if sub:

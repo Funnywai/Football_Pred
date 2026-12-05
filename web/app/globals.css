@@ -1053,6 +1053,15 @@ th.num {
   font-weight: 500;
 }
 
+.prob__odds {
+  display: flex;
+  gap: 11px;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  white-space: nowrap;
+}
+
 /* Triplet */
 
 .triplet {
@@ -3392,19 +3401,19 @@ th.num {
   }
 }
 
-/* Predictions has 11 columns; lock widths so Match and Kickoff cannot overlap. */
+/* Predictions has 10 columns; lock widths so Match, Kickoff and both Prob blocks stay aligned. */
 .table--predictions td {
   overflow: hidden;
 }
 
 .table--predictions th:nth-child(1),
 .table--predictions td:nth-child(1) {
-  width: 16.7%;
+  width: 16%;
 }
 
 .table--predictions th:nth-child(2),
 .table--predictions td:nth-child(2) {
-  width: 9%;
+  width: 8.5%;
 }
 
 .table--predictions th:nth-child(3),
@@ -3413,23 +3422,15 @@ th.num {
 }
 
 .table--predictions th:nth-child(4),
-.table--predictions td:nth-child(4) {
-  width: 18%;
-}
-
+.table--predictions td:nth-child(4),
 .table--predictions th:nth-child(5),
 .table--predictions td:nth-child(5) {
-  width: 8%;
+  width: 175px;
 }
 
 .table--predictions th:nth-child(n + 6),
 .table--predictions td:nth-child(n + 6) {
-  width: 7.66%;
-}
-
-.table--predictions th:nth-child(4),
-.table--predictions td:nth-child(4) {
-  width: 200px;
+  width: 7.5%;
 }
 
 .table--predictions .match__teams {
@@ -3437,7 +3438,7 @@ th.num {
 }
 
 /* Percentage column widths collapse below the desktop breakpoint; force the
-   wrapper to scroll instead of squeezing 11 columns into unreadable slivers. */
+   wrapper to scroll instead of squeezing 10 columns into unreadable slivers. */
 @media (max-width: 900px) {
   .table--predictions {
     min-width: 1180px;
