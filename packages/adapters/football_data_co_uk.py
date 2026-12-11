@@ -108,6 +108,14 @@ class HistoricalMatchRow:
     ps_home: Decimal | None
     ps_draw: Decimal | None
     ps_away: Decimal | None
+    b365_over_25: Decimal | None = None
+    b365_under_25: Decimal | None = None
+    ps_over_25: Decimal | None = None
+    ps_under_25: Decimal | None = None
+    b365_close_over_25: Decimal | None = None
+    b365_close_under_25: Decimal | None = None
+    ps_close_over_25: Decimal | None = None
+    ps_close_under_25: Decimal | None = None
 
 
 class FootballDataCoUkAdapter(BaseAdapter):
@@ -197,6 +205,18 @@ class FootballDataCoUkAdapter(BaseAdapter):
                     ps_home=_decimal_or_none(raw.get("PSH"), "PSH", row_ref),
                     ps_draw=_decimal_or_none(raw.get("PSD"), "PSD", row_ref),
                     ps_away=_decimal_or_none(raw.get("PSA"), "PSA", row_ref),
+                    b365_over_25=_decimal_or_none(raw.get("B365>2.5"), "B365>2.5", row_ref),
+                    b365_under_25=_decimal_or_none(raw.get("B365<2.5"), "B365<2.5", row_ref),
+                    ps_over_25=_decimal_or_none(raw.get("P>2.5"), "P>2.5", row_ref),
+                    ps_under_25=_decimal_or_none(raw.get("P<2.5"), "P<2.5", row_ref),
+                    b365_close_over_25=_decimal_or_none(
+                        raw.get("B365C>2.5"), "B365C>2.5", row_ref
+                    ),
+                    b365_close_under_25=_decimal_or_none(
+                        raw.get("B365C<2.5"), "B365C<2.5", row_ref
+                    ),
+                    ps_close_over_25=_decimal_or_none(raw.get("PC>2.5"), "PC>2.5", row_ref),
+                    ps_close_under_25=_decimal_or_none(raw.get("PC<2.5"), "PC<2.5", row_ref),
                 )
             )
         return rows

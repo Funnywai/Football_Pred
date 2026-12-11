@@ -93,6 +93,19 @@ class DcGlmRatings:
         return min(14.0, max(2.0, delta_days))
 
 
+@dataclass(frozen=True, slots=True)
+class DcMatchObservation:
+    """In-memory match record for DB-free DC-GLM + Elo fitting."""
+
+    competition_id: uuid.UUID
+    season: str
+    home_team_id: uuid.UUID
+    away_team_id: uuid.UUID
+    home_goals_90: int
+    away_goals_90: int
+    kickoff_at: datetime
+
+
 @dataclass(frozen=True)
 class DcEloPrediction:
     """Detailed output of dc-elo-v3 prediction including anchoring metadata."""
@@ -164,6 +177,367 @@ def power_devig_two_way(
     return normalized[0], normalized[1]
 
 
+def _fit_dc_glm_core(
+    observations: Sequence[DcMatchObservation],
+    *,
+    as_of_utc: datetime,
+    half_life_days: float,
+    l2_penalty: float,
+    comp_l2_penalty: float,
+    elo_k: float,
+    elo_home_advantage: float,
+    elo_initial: float,
+    seasonal_reversion: float,
+    fit_competition_offsets: bool,
+    model_version: str,
+    iterations: int,
+) -> DcGlmRatings:
+    if not observations:
+        return DcGlmRatings(
+            mu=math.log(1.15),
+            home_advantage=math.log(1.35 / 1.15),
+            attack=MappingProxyType({}),
+            defense=MappingProxyType({}),
+            effective_matches=MappingProxyType({}),
+            elo=MappingProxyType({}),
+            match_count=0,
+            model_version=model_version,
+        )
+
+    decay = math.log(2.0) / half_life_days
+    team_list: list[uuid.UUID] = []
+    team_idx: dict[uuid.UUID, int] = {}
+    comp_list: list[uuid.UUID] = []
+    comp_idx: dict[uuid.UUID, int] = {}
+    team_n: dict[uuid.UUID, float] = defaultdict(float)
+    elo: dict[uuid.UUID, float] = {}
+    last_season: dict[uuid.UUID, str] = {}
+    last_match_at: dict[uuid.UUID, datetime] = {}
+    data: list[tuple[int, int, int, int, int, float]] = []
+
+    for obs in observations:
+        hg = obs.home_goals_90
+        ag = obs.away_goals_90
+        home_id = obs.home_team_id
+        away_id = obs.away_team_id
+        comp_id = obs.competition_id
+        kickoff = ensure_utc(obs.kickoff_at)
+
+        if seasonal_reversion > 0.0:
+            for tid in (home_id, away_id):
+                prev_season = last_season.get(tid)
+                if prev_season is not None and prev_season != obs.season:
+                    current_elo = elo.get(tid, elo_initial)
+                    elo[tid] = (
+                        (1.0 - seasonal_reversion) * current_elo
+                        + seasonal_reversion * elo_initial
+                    )
+                last_season[tid] = obs.season
+
+        eh = elo.get(home_id, elo_initial)
+        ea = elo.get(away_id, elo_initial)
+        exp_h = 1.0 / (1.0 + 10.0 ** (-(eh + elo_home_advantage - ea) / 400.0))
+        res = 1.0 if hg > ag else (0.5 if hg == ag else 0.0)
+        mult = math.log(abs(hg - ag) + 1.0) + 1.0
+        delta = elo_k * mult * (res - exp_h)
+        elo[home_id] = eh + delta
+        elo[away_id] = ea - delta
+
+        age_days = max(0.0, (as_of_utc - kickoff).total_seconds() / 86400.0)
+        weight = math.exp(-decay * age_days)
+
+        hi = team_idx.get(home_id)
+        if hi is None:
+            hi = len(team_list)
+            team_idx[home_id] = hi
+            team_list.append(home_id)
+        ai = team_idx.get(away_id)
+        if ai is None:
+            ai = len(team_list)
+            team_idx[away_id] = ai
+            team_list.append(away_id)
+        ci = comp_idx.get(comp_id)
+        if ci is None:
+            ci = len(comp_list)
+            comp_idx[comp_id] = ci
+            comp_list.append(comp_id)
+
+        team_n[home_id] += weight
+        team_n[away_id] += weight
+        last_match_at[home_id] = kickoff
+        last_match_at[away_id] = kickoff
+        data.append((ci, hi, ai, hg, ag, weight))
+
+    nt = len(team_list)
+    nc = len(comp_list)
+    atk = [0.0] * nt
+    dfn = [0.0] * nt
+    comp_mu = [0.0] * nc
+    comp_ha = [0.0] * nc
+    mu = math.log(1.25)
+    home_adv = 0.22
+    _exp = math.exp
+
+    for _ in range(iterations):
+        if not fit_competition_offsets:
+            gh = hh = ga = ha = 0.0
+            for _ci, hi, ai, hg, ag, weight in data:
+                lh = _exp(max(-4.0, min(3.0, mu + home_adv + atk[hi] + dfn[ai])))
+                la = _exp(max(-4.0, min(3.0, mu + atk[ai] + dfn[hi])))
+                gh += weight * (hg - lh)
+                hh += weight * lh
+                ga += weight * (ag - la)
+                ha += weight * la
+            if hh + ha > 1e-9:
+                mu = max(-3.0, min(3.0, mu + (gh + ga) / (hh + ha)))
+            if hh > 1e-9:
+                home_adv = max(
+                    -1.0, min(1.5, home_adv + (gh - 0.05 * home_adv) / (hh + 0.05))
+                )
+
+            g_atk = [0.0] * nt
+            h_atk = [0.0] * nt
+            g_dfn = [0.0] * nt
+            h_dfn = [0.0] * nt
+            for _ci, hi, ai, hg, ag, weight in data:
+                lh = _exp(max(-4.0, min(3.0, mu + home_adv + atk[hi] + dfn[ai])))
+                la = _exp(max(-4.0, min(3.0, mu + atk[ai] + dfn[hi])))
+                dh = weight * (hg - lh)
+                da = weight * (ag - la)
+                wlh = weight * lh
+                wla = weight * la
+                g_atk[hi] += dh
+                h_atk[hi] += wlh
+                g_dfn[ai] += dh
+                h_dfn[ai] += wlh
+                g_atk[ai] += da
+                h_atk[ai] += wla
+                g_dfn[hi] += da
+                h_dfn[hi] += wla
+
+            for i in range(nt):
+                step_a = (g_atk[i] - l2_penalty * atk[i]) / (h_atk[i] + l2_penalty)
+                atk[i] = max(-1.5, min(1.5, atk[i] + 0.8 * step_a))
+                step_d = (g_dfn[i] - l2_penalty * dfn[i]) / (h_dfn[i] + l2_penalty)
+                dfn[i] = max(-1.5, min(1.5, dfn[i] + 0.8 * step_d))
+
+            mean_a = sum(atk) / nt
+            mean_d = sum(dfn) / nt
+            for i in range(nt):
+                atk[i] -= mean_a
+                dfn[i] -= mean_d
+            mu = max(-3.0, min(3.0, mu + mean_a + mean_d))
+            continue
+
+        # Block 1: exact 2x2 Newton step for (mu, home_adv)
+        gh = hh = ga = ha = 0.0
+        for ci, hi, ai, hg, ag, weight in data:
+            c_mu = comp_mu[ci]
+            c_ha = comp_ha[ci]
+            lh = _exp(max(-4.0, min(3.0, mu + c_mu + home_adv + c_ha + atk[hi] + dfn[ai])))
+            la = _exp(max(-4.0, min(3.0, mu + c_mu + atk[ai] + dfn[hi])))
+            gh += weight * (hg - lh)
+            hh += weight * lh
+            ga += weight * (ag - la)
+            ha += weight * la
+        g_mu = gh + ga
+        g_ha = gh - 0.05 * home_adv
+        h11 = hh + ha
+        h12 = hh
+        h22 = hh + 0.05
+        det = h11 * h22 - h12 * h12
+        if det > 1e-12:
+            d_mu = max(-0.5, min(0.5, (h22 * g_mu - h12 * g_ha) / det))
+            d_ha = max(-0.5, min(0.5, (-h12 * g_mu + h11 * g_ha) / det))
+            mu = max(-3.0, min(3.0, mu + d_mu))
+            home_adv = max(-1.0, min(1.5, home_adv + d_ha))
+
+        # Block 2: damped team attack/defense updates on updated (mu, home_adv)
+        g_atk = [0.0] * nt
+        h_atk = [0.0] * nt
+        g_dfn = [0.0] * nt
+        h_dfn = [0.0] * nt
+        for ci, hi, ai, hg, ag, weight in data:
+            c_mu = comp_mu[ci]
+            c_ha = comp_ha[ci]
+            lh = _exp(max(-4.0, min(3.0, mu + c_mu + home_adv + c_ha + atk[hi] + dfn[ai])))
+            la = _exp(max(-4.0, min(3.0, mu + c_mu + atk[ai] + dfn[hi])))
+            dh = weight * (hg - lh)
+            da = weight * (ag - la)
+            wlh = weight * lh
+            wla = weight * la
+            g_atk[hi] += dh
+            h_atk[hi] += wlh
+            g_dfn[ai] += dh
+            h_dfn[ai] += wlh
+            g_atk[ai] += da
+            h_atk[ai] += wla
+            g_dfn[hi] += da
+            h_dfn[hi] += wla
+
+        for i in range(nt):
+            step_a = (g_atk[i] - l2_penalty * atk[i]) / (h_atk[i] + l2_penalty)
+            atk[i] = max(-1.5, min(1.5, atk[i] + 0.5 * step_a))
+            step_d = (g_dfn[i] - l2_penalty * dfn[i]) / (h_dfn[i] + l2_penalty)
+            dfn[i] = max(-1.5, min(1.5, dfn[i] + 0.5 * step_d))
+
+        mean_a = sum(atk) / nt
+        mean_d = sum(dfn) / nt
+        for i in range(nt):
+            atk[i] -= mean_a
+            dfn[i] -= mean_d
+        mu = max(-3.0, min(3.0, mu + mean_a + mean_d))
+
+        # Block 3: exact 2x2 Newton per competition (comp_mu, comp_ha) + zero-sum centering
+        if nc > 1:
+            gch = [0.0] * nc
+            hch = [0.0] * nc
+            gca = [0.0] * nc
+            hca = [0.0] * nc
+            for ci, hi, ai, hg, ag, weight in data:
+                lh = _exp(
+                    max(-4.0, min(3.0, mu + comp_mu[ci] + home_adv + comp_ha[ci] + atk[hi] + dfn[ai]))
+                )
+                la = _exp(max(-4.0, min(3.0, mu + comp_mu[ci] + atk[ai] + dfn[hi])))
+                gch[ci] += weight * (hg - lh)
+                hch[ci] += weight * lh
+                gca[ci] += weight * (ag - la)
+                hca[ci] += weight * la
+
+            for i in range(nc):
+                g1 = gch[i] + gca[i] - comp_l2_penalty * comp_mu[i]
+                g2 = gch[i] - comp_l2_penalty * comp_ha[i]
+                a11 = hch[i] + hca[i] + comp_l2_penalty
+                a12 = hch[i]
+                a22 = hch[i] + comp_l2_penalty
+                cdet = a11 * a22 - a12 * a12
+                if cdet > 1e-12:
+                    d1 = max(-0.25, min(0.25, (a22 * g1 - a12 * g2) / cdet))
+                    d2 = max(-0.25, min(0.25, (-a12 * g1 + a11 * g2) / cdet))
+                    comp_mu[i] = max(-0.5, min(0.5, comp_mu[i] + 0.5 * d1))
+                    comp_ha[i] = max(-0.5, min(0.5, comp_ha[i] + 0.5 * d2))
+
+            mean_cmu = sum(comp_mu) / nc
+            mean_cha = sum(comp_ha) / nc
+            for i in range(nc):
+                comp_mu[i] -= mean_cmu
+                comp_ha[i] -= mean_cha
+            mu = max(-3.0, min(3.0, mu + mean_cmu))
+            home_adv = max(-1.0, min(1.5, home_adv + mean_cha))
+
+    atk_map = {tid: atk[i] for i, tid in enumerate(team_list)}
+    dfn_map = {tid: dfn[i] for i, tid in enumerate(team_list)}
+    comp_mu_map = (
+        {cid: comp_mu[i] for i, cid in enumerate(comp_list)}
+        if fit_competition_offsets
+        else {}
+    )
+    comp_ha_map = (
+        {cid: comp_ha[i] for i, cid in enumerate(comp_list)}
+        if fit_competition_offsets
+        else {}
+    )
+    return DcGlmRatings(
+        mu=mu,
+        home_advantage=home_adv,
+        attack=MappingProxyType(atk_map),
+        defense=MappingProxyType(dfn_map),
+        effective_matches=MappingProxyType(dict(team_n)),
+        elo=MappingProxyType(elo),
+        match_count=len(observations),
+        model_version=model_version,
+        comp_mu_offset=MappingProxyType(comp_mu_map),
+        comp_home_adv_offset=MappingProxyType(comp_ha_map),
+        last_match_at=MappingProxyType(last_match_at),
+    )
+
+
+def _validate_fit_params(
+    half_life_days: float,
+    l2_penalty: float,
+    comp_l2_penalty: float,
+) -> None:
+    if half_life_days <= 0 or not math.isfinite(half_life_days):
+        raise ValueError("half_life_days must be a positive finite number")
+    if l2_penalty <= 0 or not math.isfinite(l2_penalty):
+        raise ValueError("l2_penalty must be a positive finite number")
+    if comp_l2_penalty <= 0 or not math.isfinite(comp_l2_penalty):
+        raise ValueError("comp_l2_penalty must be a positive finite number")
+
+
+def fit_dc_glm_observations(
+    observations: Sequence[DcMatchObservation],
+    *,
+    as_of: datetime,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+    l2_penalty: float = DEFAULT_L2_PENALTY,
+    comp_l2_penalty: float = DEFAULT_COMP_L2_PENALTY,
+    elo_k: float = DEFAULT_ELO_K,
+    elo_home_advantage: float = DEFAULT_ELO_HOME_ADVANTAGE,
+    elo_initial: float = DEFAULT_ELO_INITIAL,
+    seasonal_reversion: float = 0.0,
+    fit_competition_offsets: bool = False,
+    model_version: str = V3_MODEL_VERSION,
+    iterations: int = 25,
+) -> DcGlmRatings:
+    """Fit regularized Poisson GLM and Elo from in-memory observations strictly before ``as_of``."""
+    _validate_fit_params(half_life_days, l2_penalty, comp_l2_penalty)
+    as_of_utc = ensure_utc(as_of)
+    filtered = sorted(
+        (obs for obs in observations if ensure_utc(obs.kickoff_at) < as_of_utc),
+        key=lambda obs: (
+            ensure_utc(obs.kickoff_at),
+            obs.competition_id,
+            obs.home_team_id,
+            obs.away_team_id,
+        ),
+    )
+    return _fit_dc_glm_core(
+        filtered,
+        as_of_utc=as_of_utc,
+        half_life_days=half_life_days,
+        l2_penalty=l2_penalty,
+        comp_l2_penalty=comp_l2_penalty,
+        elo_k=elo_k,
+        elo_home_advantage=elo_home_advantage,
+        elo_initial=elo_initial,
+        seasonal_reversion=seasonal_reversion,
+        fit_competition_offsets=fit_competition_offsets,
+        model_version=model_version,
+        iterations=iterations,
+    )
+
+
+def fit_dc_glm_v4_observations(
+    observations: Sequence[DcMatchObservation],
+    *,
+    as_of: datetime,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+    l2_penalty: float = DEFAULT_L2_PENALTY,
+    comp_l2_penalty: float = DEFAULT_COMP_L2_PENALTY,
+    elo_k: float = DEFAULT_ELO_K,
+    elo_home_advantage: float = DEFAULT_ELO_HOME_ADVANTAGE,
+    elo_initial: float = DEFAULT_ELO_INITIAL,
+    seasonal_reversion: float = DEFAULT_SEASONAL_ELO_REVERSION,
+    iterations: int = 25,
+) -> DcGlmRatings:
+    """Fit competition-aware DcGlmRatings from in-memory observations."""
+    return fit_dc_glm_observations(
+        observations,
+        as_of=as_of,
+        half_life_days=half_life_days,
+        l2_penalty=l2_penalty,
+        comp_l2_penalty=comp_l2_penalty,
+        elo_k=elo_k,
+        elo_home_advantage=elo_home_advantage,
+        elo_initial=elo_initial,
+        seasonal_reversion=seasonal_reversion,
+        fit_competition_offsets=True,
+        model_version=V4_MODEL_VERSION,
+        iterations=iterations,
+    )
+
+
 def fit_dc_glm_ratings(
     session: Session,
     *,
@@ -180,12 +554,7 @@ def fit_dc_glm_ratings(
     iterations: int = 25,
 ) -> DcGlmRatings:
     """Fit cross-competition regularized Poisson GLM and Elo strictly before ``as_of``."""
-    if half_life_days <= 0 or not math.isfinite(half_life_days):
-        raise ValueError("half_life_days must be a positive finite number")
-    if l2_penalty <= 0 or not math.isfinite(l2_penalty):
-        raise ValueError("l2_penalty must be a positive finite number")
-    if comp_l2_penalty <= 0 or not math.isfinite(comp_l2_penalty):
-        raise ValueError("comp_l2_penalty must be a positive finite number")
+    _validate_fit_params(half_life_days, l2_penalty, comp_l2_penalty)
 
     as_of_utc = ensure_utc(as_of)
     statement = (
@@ -199,157 +568,32 @@ def fit_dc_glm_ratings(
         .order_by(Match.kickoff_at.asc(), Match.id.asc())
     )
     matches = list(session.scalars(statement).all())
-    if not matches:
-        return DcGlmRatings(
-            mu=math.log(1.15),
-            home_advantage=math.log(1.35 / 1.15),
-            attack=MappingProxyType({}),
-            defense=MappingProxyType({}),
-            effective_matches=MappingProxyType({}),
-            elo=MappingProxyType({}),
-            match_count=0,
-            model_version=model_version,
+    observations = [
+        DcMatchObservation(
+            competition_id=match.competition_id,
+            season=match.season,
+            home_team_id=match.home_team_id,
+            away_team_id=match.away_team_id,
+            home_goals_90=match.home_goals_90,
+            away_goals_90=match.away_goals_90,
+            kickoff_at=match.kickoff_at,
         )
-
-    decay = math.log(2.0) / half_life_days
-    teams: set[uuid.UUID] = set()
-    competitions: set[uuid.UUID] = set()
-    team_n: dict[uuid.UUID, float] = defaultdict(float)
-    elo: dict[uuid.UUID, float] = {}
-    last_season: dict[uuid.UUID, str] = {}
-    last_match_at: dict[uuid.UUID, datetime] = {}
-    data: list[tuple[uuid.UUID, uuid.UUID, uuid.UUID, int, int, float]] = []
-
-    for match in matches:
-        assert match.home_goals_90 is not None and match.away_goals_90 is not None
-        hg = match.home_goals_90
-        ag = match.away_goals_90
-        home_id = match.home_team_id
-        away_id = match.away_team_id
-        comp_id = match.competition_id
-        kickoff = ensure_utc(match.kickoff_at)
-
-        if seasonal_reversion > 0.0:
-            for tid in (home_id, away_id):
-                prev_season = last_season.get(tid)
-                if prev_season is not None and prev_season != match.season:
-                    current_elo = elo.get(tid, elo_initial)
-                    elo[tid] = (
-                        (1.0 - seasonal_reversion) * current_elo
-                        + seasonal_reversion * elo_initial
-                    )
-                last_season[tid] = match.season
-
-        eh = elo.get(home_id, elo_initial)
-        ea = elo.get(away_id, elo_initial)
-        exp_h = 1.0 / (1.0 + 10.0 ** (-(eh + elo_home_advantage - ea) / 400.0))
-        res = 1.0 if hg > ag else (0.5 if hg == ag else 0.0)
-        mult = math.log(abs(hg - ag) + 1.0) + 1.0
-        delta = elo_k * mult * (res - exp_h)
-        elo[home_id] = eh + delta
-        elo[away_id] = ea - delta
-
-        age_days = max(0.0, (as_of_utc - kickoff).total_seconds() / 86400.0)
-        weight = math.exp(-decay * age_days)
-        teams.add(home_id)
-        teams.add(away_id)
-        competitions.add(comp_id)
-        team_n[home_id] += weight
-        team_n[away_id] += weight
-        last_match_at[home_id] = kickoff
-        last_match_at[away_id] = kickoff
-        data.append((comp_id, home_id, away_id, hg, ag, weight))
-
-    atk: dict[uuid.UUID, float] = {team_id: 0.0 for team_id in teams}
-    dfn: dict[uuid.UUID, float] = {team_id: 0.0 for team_id in teams}
-    comp_mu: dict[uuid.UUID, float] = {comp_id: 0.0 for comp_id in competitions}
-    comp_ha: dict[uuid.UUID, float] = {comp_id: 0.0 for comp_id in competitions}
-    mu = math.log(1.25)
-    home_adv = 0.22
-
-    for _ in range(iterations):
-        gh = hh = ga = ha = 0.0
-        for comp_id, home_id, away_id, hg, ag, weight in data:
-            c_mu = comp_mu[comp_id] if fit_competition_offsets else 0.0
-            c_ha = comp_ha[comp_id] if fit_competition_offsets else 0.0
-            lh = math.exp(
-                max(-4.0, min(3.0, mu + c_mu + home_adv + c_ha + atk[home_id] + dfn[away_id]))
-            )
-            la = math.exp(max(-4.0, min(3.0, mu + c_mu + atk[away_id] + dfn[home_id])))
-            gh += weight * (hg - lh)
-            hh += weight * lh
-            ga += weight * (ag - la)
-            ha += weight * la
-        if hh + ha > 1e-9:
-            mu = max(-3.0, min(3.0, mu + (gh + ga) / (hh + ha)))
-        if hh > 1e-9:
-            home_adv = max(-1.0, min(1.5, home_adv + (gh - 0.05 * home_adv) / (hh + 0.05)))
-
-        g_atk: dict[uuid.UUID, float] = defaultdict(float)
-        h_atk: dict[uuid.UUID, float] = defaultdict(float)
-        g_dfn: dict[uuid.UUID, float] = defaultdict(float)
-        h_dfn: dict[uuid.UUID, float] = defaultdict(float)
-        g_cmu: dict[uuid.UUID, float] = defaultdict(float)
-        h_cmu: dict[uuid.UUID, float] = defaultdict(float)
-        g_cha: dict[uuid.UUID, float] = defaultdict(float)
-        h_cha: dict[uuid.UUID, float] = defaultdict(float)
-        for comp_id, home_id, away_id, hg, ag, weight in data:
-            c_mu = comp_mu[comp_id] if fit_competition_offsets else 0.0
-            c_ha = comp_ha[comp_id] if fit_competition_offsets else 0.0
-            lh = math.exp(
-                max(-4.0, min(3.0, mu + c_mu + home_adv + c_ha + atk[home_id] + dfn[away_id]))
-            )
-            la = math.exp(max(-4.0, min(3.0, mu + c_mu + atk[away_id] + dfn[home_id])))
-            g_atk[home_id] += weight * (hg - lh)
-            h_atk[home_id] += weight * lh
-            g_dfn[away_id] += weight * (hg - lh)
-            h_dfn[away_id] += weight * lh
-            g_atk[away_id] += weight * (ag - la)
-            h_atk[away_id] += weight * la
-            g_dfn[home_id] += weight * (ag - la)
-            h_dfn[home_id] += weight * la
-            if fit_competition_offsets:
-                g_cmu[comp_id] += weight * ((hg - lh) + (ag - la))
-                h_cmu[comp_id] += weight * (lh + la)
-                g_cha[comp_id] += weight * (hg - lh)
-                h_cha[comp_id] += weight * lh
-
-        for team_id in teams:
-            step_a = (g_atk[team_id] - l2_penalty * atk[team_id]) / (h_atk[team_id] + l2_penalty)
-            atk[team_id] = max(-1.5, min(1.5, atk[team_id] + 0.8 * step_a))
-            step_d = (g_dfn[team_id] - l2_penalty * dfn[team_id]) / (h_dfn[team_id] + l2_penalty)
-            dfn[team_id] = max(-1.5, min(1.5, dfn[team_id] + 0.8 * step_d))
-
-        if fit_competition_offsets:
-            for comp_id in competitions:
-                step_cmu = (g_cmu[comp_id] - comp_l2_penalty * comp_mu[comp_id]) / (
-                    h_cmu[comp_id] + comp_l2_penalty
-                )
-                comp_mu[comp_id] = max(-0.5, min(0.5, comp_mu[comp_id] + 0.8 * step_cmu))
-                step_cha = (g_cha[comp_id] - comp_l2_penalty * comp_ha[comp_id]) / (
-                    h_cha[comp_id] + comp_l2_penalty
-                )
-                comp_ha[comp_id] = max(-0.5, min(0.5, comp_ha[comp_id] + 0.8 * step_cha))
-
-        mean_a = sum(atk.values()) / len(atk)
-        mean_d = sum(dfn.values()) / len(dfn)
-        for team_id in teams:
-            atk[team_id] -= mean_a
-            dfn[team_id] -= mean_d
-        mu = max(-3.0, min(3.0, mu + mean_a + mean_d))
-
-    return DcGlmRatings(
-        mu=mu,
-        home_advantage=home_adv,
-        attack=MappingProxyType(atk),
-        defense=MappingProxyType(dfn),
-        effective_matches=MappingProxyType(dict(team_n)),
-        elo=MappingProxyType(elo),
-        match_count=len(matches),
+        for match in matches
+        if match.home_goals_90 is not None and match.away_goals_90 is not None
+    ]
+    return _fit_dc_glm_core(
+        observations,
+        as_of_utc=as_of_utc,
+        half_life_days=half_life_days,
+        l2_penalty=l2_penalty,
+        comp_l2_penalty=comp_l2_penalty,
+        elo_k=elo_k,
+        elo_home_advantage=elo_home_advantage,
+        elo_initial=elo_initial,
+        seasonal_reversion=seasonal_reversion,
+        fit_competition_offsets=fit_competition_offsets,
         model_version=model_version,
-        comp_mu_offset=MappingProxyType(comp_mu if fit_competition_offsets else {}),
-        comp_home_adv_offset=MappingProxyType(comp_ha if fit_competition_offsets else {}),
-        last_match_at=MappingProxyType(last_match_at),
+        iterations=iterations,
     )
 
 

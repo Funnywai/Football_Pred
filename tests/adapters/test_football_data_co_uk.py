@@ -282,3 +282,43 @@ def test_fetch_league_csv_raises_on_unfollowable_redirect():
         pytest.raises(AdapterHTTPError, match="returned 302"),
     ):
         adapter.fetch_league_csv("EPL", 2025)
+
+
+def test_parse_csv_reads_over_under_25_opening_and_closing_odds():
+    csv_text = (
+        "Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,B365H,B365D,B365A,PSH,PSD,PSA,"
+        "B365>2.5,B365<2.5,P>2.5,P<2.5,B365C>2.5,B365C<2.5,PC>2.5,PC<2.5\n"
+        "15/08/2026,14:00,Arsenal,Chelsea,2,1,H,2.05,3.40,3.80,2.10,3.50,3.90,"
+        "1.85,2.00,1.88,2.02,1.90,1.95,1.92,1.98\n"
+        "16/08/2026,,Liverpool,Everton,0,0,D,2.20,3.30,3.50,,,,,,,,,\n"
+    )
+    rows = FootballDataCoUkAdapter.parse_csv(csv_text, "EPL", 2025)
+    assert len(rows) == 2
+    first = rows[0]
+    assert first.b365_over_25 == Decimal("1.85")
+    assert first.b365_under_25 == Decimal("2.00")
+    assert first.ps_over_25 == Decimal("1.88")
+    assert first.ps_under_25 == Decimal("2.02")
+    assert first.b365_close_over_25 == Decimal("1.90")
+    assert first.b365_close_under_25 == Decimal("1.95")
+    assert first.ps_close_over_25 == Decimal("1.92")
+    assert first.ps_close_under_25 == Decimal("1.98")
+
+    second = rows[1]
+    assert second.b365_over_25 is None
+    assert second.ps_close_under_25 is None
+
+
+def test_parse_csv_defaults_ou25_fields_to_none_when_columns_absent():
+    rows = FootballDataCoUkAdapter.parse_csv(CSV_TEXT, "EPL", 2025)
+    assert rows[0].b365_over_25 is None
+    assert rows[0].ps_close_over_25 is None
+
+
+def test_parse_csv_rejects_malformed_ou25_odds():
+    csv_text = (
+        "Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,B365>2.5,B365<2.5\n"
+        "15/08/2026,14:00,Arsenal,Chelsea,2,1,H,bad,1.95\n"
+    )
+    with pytest.raises(AdapterSchemaError, match="B365>2.5"):
+        FootballDataCoUkAdapter.parse_csv(csv_text, "EPL", 2025)

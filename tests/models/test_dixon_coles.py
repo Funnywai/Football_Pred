@@ -14,7 +14,10 @@ from packages.models.dixon_coles import (
     V3_MODEL_VERSION,
     V3_PURE_MODEL_VERSION,
     V4_MODEL_VERSION,
+    DcMatchObservation,
+    fit_dc_glm_observations,
     fit_dc_glm_ratings,
+    fit_dc_glm_v4_observations,
     fit_dc_glm_v4_ratings,
     power_devig,
     power_devig_two_way,
@@ -360,3 +363,118 @@ def test_predict_dc_elo_v4_rest_xg_and_secondary_markets(session: Session):
     )
     assert sec is not None
     assert abs(sec[Side.H] - D("0.5769")) < D("0.02")
+
+
+def test_fit_dc_glm_observations_matches_db_and_enforces_temporal_cutoff(session: Session):
+    epl = _seed_comp(session, "EPL")
+    arsenal = _seed_team(session, "Arsenal")
+    chelsea = _seed_team(session, "Chelsea")
+    everton = _seed_team(session, "Everton")
+
+    specs = [
+        (epl.id, "2025/26", arsenal.id, chelsea.id, 3, 1, AS_OF - timedelta(days=40)),
+        (epl.id, "2025/26", chelsea.id, everton.id, 1, 0, AS_OF - timedelta(days=20)),
+        (epl.id, "2026/27", everton.id, arsenal.id, 0, 2, AS_OF - timedelta(days=5)),
+        # At or after AS_OF must be ignored by observation fitters too
+        (epl.id, "2026/27", everton.id, chelsea.id, 5, 5, AS_OF),
+        (epl.id, "2026/27", chelsea.id, arsenal.id, 4, 4, AS_OF + timedelta(days=1)),
+    ]
+    observations: list[DcMatchObservation] = []
+    for comp_id, season, home_id, away_id, hg, ag, kickoff in specs:
+        session.add(
+            Match(
+                competition_id=comp_id,
+                season=season,
+                kickoff_at=kickoff,
+                home_team_id=home_id,
+                away_team_id=away_id,
+                status=MatchStatus.FINISHED,
+                home_goals_90=hg,
+                away_goals_90=ag,
+                source_match_ids={},
+                coverage_flags=[],
+            )
+        )
+        observations.append(
+            DcMatchObservation(
+                competition_id=comp_id,
+                season=season,
+                home_team_id=home_id,
+                away_team_id=away_id,
+                home_goals_90=hg,
+                away_goals_90=ag,
+                kickoff_at=kickoff,
+            )
+        )
+    session.flush()
+
+    db_v3 = fit_dc_glm_ratings(session, as_of=AS_OF)
+    obs_v3 = fit_dc_glm_observations(list(reversed(observations)), as_of=AS_OF)
+    assert obs_v3.match_count == db_v3.match_count == 3
+    assert obs_v3.mu == db_v3.mu
+    assert obs_v3.home_advantage == db_v3.home_advantage
+    assert obs_v3.elo == db_v3.elo
+
+    db_v4 = fit_dc_glm_v4_ratings(session, as_of=AS_OF)
+    obs_v4 = fit_dc_glm_v4_observations(list(reversed(observations)), as_of=AS_OF)
+    assert obs_v4.match_count == db_v4.match_count == 3
+    assert obs_v4.mu == db_v4.mu
+    assert obs_v4.comp_mu_offset == db_v4.comp_mu_offset
+    assert obs_v4.elo == db_v4.elo
+
+
+def test_fit_dc_glm_v4_multi_league_converges_without_clamp_divergence():
+    comps = [uuid.uuid5(uuid.NAMESPACE_URL, f"comp:{c}") for c in ("EPL", "BL1", "SA")]
+    # Distinct scoring rates per league (BL1 highest, SA lowest) and realistic home edge
+    league_scores = [
+        (comps[0], [(2, 1), (1, 1), (1, 2), (2, 0), (0, 1), (2, 2)]),
+        (comps[1], [(3, 2), (2, 2), (2, 3), (3, 1), (1, 2), (3, 2)]),
+        (comps[2], [(1, 0), (0, 0), (1, 1), (0, 1), (2, 1), (1, 1)]),
+    ]
+    observations: list[DcMatchObservation] = []
+    day_offset = 1
+    for comp_id, patterns in league_scores:
+        teams = [
+            uuid.uuid5(uuid.NAMESPACE_URL, f"team:{comp_id}:{idx}")
+            for idx in range(6)
+        ]
+        for rnd in range(8):
+            for idx in range(6):
+                hg, ag = patterns[(rnd + idx) % len(patterns)]
+                observations.append(
+                    DcMatchObservation(
+                        competition_id=comp_id,
+                        season="2025/26",
+                        home_team_id=teams[idx],
+                        away_team_id=teams[(idx + 1 + (rnd % 4)) % 6],
+                        home_goals_90=hg,
+                        away_goals_90=ag,
+                        kickoff_at=AS_OF - timedelta(days=day_offset),
+                    )
+                )
+                day_offset += 1
+
+    r15 = fit_dc_glm_v4_observations(observations, as_of=AS_OF, iterations=15)
+    r25 = fit_dc_glm_v4_observations(observations, as_of=AS_OF, iterations=25)
+
+    assert 0.0 < r25.home_advantage < 0.6
+    assert -0.5 < r25.mu < 0.6
+    assert abs(sum(r25.comp_mu_offset.values())) < 1e-9
+    assert abs(sum(r25.comp_home_adv_offset.values())) < 1e-9
+    for val in (*r25.comp_mu_offset.values(), *r25.comp_home_adv_offset.values()):
+        assert abs(val) < 0.49
+    assert r25.comp_mu_offset[comps[1]] > r25.comp_mu_offset[comps[2]]
+
+    assert abs(r25.mu - r15.mu) < 0.02
+    assert abs(r25.home_advantage - r15.home_advantage) < 0.02
+    for cid in comps:
+        assert abs(r25.comp_mu_offset[cid] - r15.comp_mu_offset[cid]) < 0.02
+
+    # Single-competition v4 must keep zero competition offsets and positive home advantage
+    single = fit_dc_glm_v4_observations(
+        [o for o in observations if o.competition_id == comps[0]],
+        as_of=AS_OF,
+    )
+    assert single.comp_mu_offset == {comps[0]: 0.0}
+    assert single.comp_home_adv_offset == {comps[0]: 0.0}
+    assert 0.0 < single.home_advantage < 0.6
