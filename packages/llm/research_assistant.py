@@ -17,6 +17,7 @@ from packages.db.models import (
     LlmResearchRun,
     Match,
 )
+from packages.ledger.experiments import active_experiment
 from packages.ledger.service import LedgerService
 from packages.llm.evidence import build_evidence_packet
 from packages.llm.prompts.registry import PromptRegistry
@@ -28,16 +29,21 @@ from packages.llm.research import (
 )
 from packages.llm.risk import (
     LLM_ASSISTANT_MODEL_VERSION,
+    LLM_HIL_LANE,
     MAX_SINGLE_BET_FRACTION,
+    apply_hil_research_risk,
     apply_research_risk,
+    llm_hil_experiment,
     llm_research_experiment,
     record_assistant_calibration,
+    record_hil_calibration,
 )
+from packages.shared.config import get_settings
 from packages.shared.time import ensure_utc, utc_now
 
-PROMPT_VERSION = "research-v3"
+PROMPT_VERSION = "research-v4"
 MIN_ACTIVE_FINDINGS = 2
-_DEFAULT_PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm" / "research_v3"
+_DEFAULT_PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm" / "research_v4"
 
 
 def _role_slice(
@@ -110,6 +116,7 @@ def _role_user_prompt(
   "key_findings": ["string"],
   "confidence": 0.0,
   "direction": "H|D|A|neutral|abstain",
+  "totals_direction": "H|L|neutral|abstain",
   "evidence_refs": ["string"],
   "uncertainties": ["string"],
   "abstain": false,
@@ -120,7 +127,7 @@ def _role_user_prompt(
         f"EVIDENCE_PACKET:\n{json.dumps(packet, sort_keys=True, default=str)}\n\n"
         f"ALLOWED_EVIDENCE_REFS:\n{json.dumps(sorted(allowed_refs))}\n\n"
         f"OUTPUT_SCHEMA:\n{schema}\n\n"
-        "Return JSON only. Role agents must not output H/D/A probabilities or stake."
+        "Return JSON only. Role agents must not output H/D/A or Over/Under probabilities or stake."
     )
 
 
@@ -129,6 +136,7 @@ def _main_user_prompt(
     packet: dict[str, Any],
     findings: list[dict[str, Any]],
     available_bankroll: Decimal,
+    available_hil_bankroll: Decimal,
 ) -> str:
     schema = """{
   "report": {
@@ -144,20 +152,31 @@ def _main_user_prompt(
   "confidence": 0.0,
   "evidence_refs": ["string"],
   "abstain": false,
-  "abstain_reason": null
+  "abstain_reason": null,
+  "hil": {
+    "line": "2.5",
+    "probabilities": {"H": 0.5, "L": 0.5},
+    "recommended_side": "H|L|abstain",
+    "recommended_stake_pct": 0.0,
+    "confidence": 0.0,
+    "reasoning": "string",
+    "abstain": true,
+    "abstain_reason": null
+  }
 }"""
     return (
         f"{prompt}\n\n"
         f"EVIDENCE_PACKET:\n{json.dumps(packet, sort_keys=True, default=str)}\n\n"
         f"ROLE_FINDINGS:\n{json.dumps(findings, sort_keys=True, default=str)}\n\n"
         f"LLM_BANKROLL_AVAILABLE: {available_bankroll}\n"
+        f"LLM_HIL_BANKROLL_AVAILABLE: {available_hil_bankroll}\n"
         "HARD_SAFETY_RULES: recommended_stake_pct is a decimal FRACTION of "
         "available bankroll (0.005 = 0.5%, 0.01 = 1%); never send percentage "
         "points such as 0.5 or 1.0 for 0.5% or 1%; the value must not exceed "
         "0.02 (2%); no bets after kickoff; odds must be fresh; minimum stake "
         "1.00 HKD; risk layer may cap or reject your recommendation.\n\n"
         f"OUTPUT_SCHEMA:\n{schema}\n\n"
-        "Return JSON only. You are the only component allowed to produce final H/D/A probabilities."
+        "Return JSON only. You are the only component allowed to produce final H/D/A and HIL Over/Under probabilities."
     )
 
 
@@ -192,6 +211,10 @@ def _parse_finding(
     if payload.get("abstain") is True or payload.get("direction") == "abstain":
         payload["abstain"] = True
         payload["direction"] = "abstain"
+        if payload.get("totals_direction") is None:
+            payload["totals_direction"] = "abstain"
+    elif payload.get("totals_direction") is None:
+        payload["totals_direction"] = "neutral"
 
     refs = payload.get("evidence_refs")
     if isinstance(refs, list):
@@ -259,6 +282,12 @@ def run_llm_research_assistant(
     available_bankroll = LedgerService(
         session, experiment_id=experiment.id
     ).available_bankroll()
+    existing_hil = active_experiment(session, LLM_HIL_LANE)
+    available_hil_bankroll = (
+        LedgerService(session, experiment_id=existing_hil.id).available_bankroll()
+        if existing_hil is not None
+        else get_settings().initial_bankroll
+    )
 
     run = LlmResearchRun(
         match_id=match.id,
@@ -330,6 +359,7 @@ def run_llm_research_assistant(
                 key_findings=[],
                 confidence=Decimal(0),
                 direction="abstain",
+                totals_direction="abstain",
                 evidence_refs=[],
                 uncertainties=[],
                 abstain=True,
@@ -343,6 +373,7 @@ def run_llm_research_assistant(
                 "key_findings": finding.key_findings,
                 "confidence": str(finding.confidence),
                 "direction": finding.direction,
+                "totals_direction": finding.totals_direction,
                 "evidence_refs": finding.evidence_refs,
                 "uncertainties": finding.uncertainties,
                 "abstain": finding.abstain,
@@ -356,6 +387,7 @@ def run_llm_research_assistant(
                 findings=finding.key_findings,
                 confidence=finding.confidence,
                 direction=finding.direction,
+                totals_direction=finding.totals_direction,
                 evidence_refs=finding.evidence_refs,
                 uncertainties=finding.uncertainties,
                 abstain=finding.abstain,
@@ -382,6 +414,7 @@ def run_llm_research_assistant(
         packet,
         finding_payloads,
         available_bankroll,
+        available_hil_bankroll,
     )
     decision: MainAgentDecision | None = None
     response = None
@@ -400,7 +433,10 @@ def run_llm_research_assistant(
                     "probabilities (H, D, A numeric values summing to 1), "
                     "recommended_side (H|D|A|abstain), recommended_stake_pct "
                     "(0 when abstaining), confidence, evidence_refs, abstain, "
-                    "abstain_reason. Even when abstaining you MUST include "
+                    "abstain_reason, and optional hil object (line, "
+                    "probabilities H/L summing to 1, recommended_side H|L|abstain, "
+                    "recommended_stake_pct, confidence, reasoning, abstain, "
+                    "abstain_reason). Even when abstaining you MUST include "
                     "probabilities, recommended_side='abstain', "
                     "recommended_stake_pct=0 and confidence."
                 )
@@ -494,6 +530,79 @@ def run_llm_research_assistant(
             reason=decision.abstain_reason or "main agent abstained",
             paper_bet_id=None,
         )
+
+    hil_decision = decision.hil
+    if hil_decision is not None:
+        hil_requested_stake_pct = hil_decision.recommended_stake_pct
+        if hil_requested_stake_pct > MAX_SINGLE_BET_FRACTION:
+            hil_decision = hil_decision.model_copy(
+                update={
+                    "recommended_stake_pct": min(
+                        hil_requested_stake_pct / Decimal(100),
+                        MAX_SINGLE_BET_FRACTION,
+                    )
+                }
+            )
+            decision = decision.model_copy(update={"hil": hil_decision})
+        run.hil_decision = hil_decision.model_dump(mode="json")
+        hil_experiment = llm_hil_experiment(session)
+        if not hil_decision.abstain:
+            hil_risk = apply_hil_research_risk(
+                session,
+                match=match,
+                packet=packet,
+                hil=hil_decision,
+                stage=stage,
+            )
+            run.hil_risk = {
+                "accepted": hil_risk.accepted,
+                "reason": hil_risk.reason,
+                "line": hil_risk.line,
+                "selection": hil_risk.selection,
+                "stake": str(hil_risk.stake) if hil_risk.stake is not None else None,
+                "requested_stake_pct": str(hil_requested_stake_pct),
+                "odds": str(hil_risk.odds) if hil_risk.odds is not None else None,
+                "paper_bet_id": (
+                    str(hil_risk.paper_bet_id) if hil_risk.paper_bet_id else None
+                ),
+                "bankroll": (
+                    str(hil_risk.bankroll) if hil_risk.bankroll is not None else None
+                ),
+                "expected_value": (
+                    str(hil_risk.expected_value)
+                    if hil_risk.expected_value is not None
+                    else None
+                ),
+                "kelly_fraction": (
+                    str(hil_risk.kelly_fraction)
+                    if hil_risk.kelly_fraction is not None
+                    else None
+                ),
+            }
+            record_hil_calibration(
+                session,
+                experiment=hil_experiment,
+                match=match,
+                packet=packet,
+                hil=hil_decision,
+                stage=stage,
+                status="bet" if hil_risk.accepted else "no_bet",
+                reason=hil_risk.reason,
+                paper_bet_id=hil_risk.paper_bet_id,
+            )
+        else:
+            run.hil_risk = None
+            record_hil_calibration(
+                session,
+                experiment=hil_experiment,
+                match=match,
+                packet=packet,
+                hil=hil_decision,
+                stage=stage,
+                status="no_bet",
+                reason=hil_decision.abstain_reason or "main agent abstained on HIL",
+                paper_bet_id=None,
+            )
     session.flush()
     return _result(run, findings, decision, run.risk)
 
@@ -519,12 +628,15 @@ def _result(
             {
                 "agent_id": finding.agent_id,
                 "direction": finding.direction,
+                "totals_direction": finding.totals_direction,
                 "abstain": finding.abstain,
                 "confidence": str(finding.confidence),
             }
             for finding in findings
         ],
         "risk": risk,
+        "hil_decision": run.hil_decision,
+        "hil_risk": run.hil_risk,
         "paper_bet_id": str(risk["paper_bet_id"]) if risk and risk.get("paper_bet_id") else None,
         "decision": decision.model_dump(mode="json") if decision is not None else None,
     }

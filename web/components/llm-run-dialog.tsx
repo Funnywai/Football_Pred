@@ -56,6 +56,14 @@ function List({
   );
 }
 
+function formatHilSelectionLabel(side: string | null | undefined): string {
+  const normalized = side?.trim().toUpperCase();
+  if (normalized === "H") return "大 (H)";
+  if (normalized === "L") return "細 (L)";
+  if (side?.trim().toLowerCase() === "abstain") return "abstain";
+  return side?.trim() || "—";
+}
+
 function DecisionSummary({ run }: { run: LlmResearchRun }) {
   const stake = run.abstain ? null : asNumber(run.recommended_stake_pct);
   const confidence = asNumber(run.confidence);
@@ -65,35 +73,89 @@ function DecisionSummary({ run }: { run: LlmResearchRun }) {
   const hasProbabilities = sides.some(
     (outcome) => asNumber(probabilities?.[outcome]) !== null,
   );
+  const hil = run.hil_decision ?? null;
+  const hilStake = hil?.abstain ? null : asNumber(hil?.recommended_stake_pct);
+  const hilConfidence = asNumber(hil?.confidence);
+  const hilProbs = hil?.probabilities;
+  const hasHilProbs =
+    asNumber(hilProbs?.H) !== null || asNumber(hilProbs?.L) !== null;
+
   return (
-    <dl className="llm-dialog__grid">
-      <div className="llm-dialog__fact">
-        <dt className="llm-dialog__fact-label">推薦</dt>
-        <dd className="llm-dialog__fact-value">{side}</dd>
-      </div>
-      <div className="llm-dialog__fact">
-        <dt className="llm-dialog__fact-label">注碼</dt>
-        <dd className="llm-dialog__fact-value">{percentLabel(stake, 2)}</dd>
-      </div>
-      <div className="llm-dialog__fact">
-        <dt className="llm-dialog__fact-label">信心</dt>
-        <dd className="llm-dialog__fact-value">{percentLabel(confidence, 1)}</dd>
-      </div>
-      <div className="llm-dialog__fact">
-        <dt className="llm-dialog__fact-label">H · D · A</dt>
-        <dd className="llm-dialog__fact-value llm-dialog__probabilities">
-          {hasProbabilities ? (
-            sides.map((outcome) => (
-              <span key={outcome}>
-                {outcome} {probabilityLabel(probabilities?.[outcome])}
-              </span>
-            ))
-          ) : (
-            <span>—</span>
-          )}
-        </dd>
-      </div>
-    </dl>
+    <>
+      <dl className="llm-dialog__grid">
+        <div className="llm-dialog__fact">
+          <dt className="llm-dialog__fact-label">HAD 推薦</dt>
+          <dd className="llm-dialog__fact-value">{side}</dd>
+        </div>
+        <div className="llm-dialog__fact">
+          <dt className="llm-dialog__fact-label">注碼</dt>
+          <dd className="llm-dialog__fact-value">{percentLabel(stake, 2)}</dd>
+        </div>
+        <div className="llm-dialog__fact">
+          <dt className="llm-dialog__fact-label">信心</dt>
+          <dd className="llm-dialog__fact-value">{percentLabel(confidence, 1)}</dd>
+        </div>
+        <div className="llm-dialog__fact">
+          <dt className="llm-dialog__fact-label">H · D · A</dt>
+          <dd className="llm-dialog__fact-value llm-dialog__probabilities">
+            {hasProbabilities ? (
+              sides.map((outcome) => (
+                <span key={outcome}>
+                  {outcome} {probabilityLabel(probabilities?.[outcome])}
+                </span>
+              ))
+            ) : (
+              <span>—</span>
+            )}
+          </dd>
+        </div>
+      </dl>
+
+      {hil ? (
+        <>
+          <p className="llm-dialog__subtitle">HIL（大小球）</p>
+          <dl className="llm-dialog__grid">
+            <div className="llm-dialog__fact">
+              <dt className="llm-dialog__fact-label">盤口 · 推薦</dt>
+              <dd className="llm-dialog__fact-value">
+                {hil.line?.trim() ? `${hil.line.trim()} · ` : ""}
+                {formatHilSelectionLabel(
+                  hil.abstain ? "abstain" : hil.recommended_side,
+                )}
+              </dd>
+            </div>
+            <div className="llm-dialog__fact">
+              <dt className="llm-dialog__fact-label">HIL 注碼</dt>
+              <dd className="llm-dialog__fact-value">
+                {percentLabel(hilStake, 2)}
+              </dd>
+            </div>
+            <div className="llm-dialog__fact">
+              <dt className="llm-dialog__fact-label">HIL 信心</dt>
+              <dd className="llm-dialog__fact-value">
+                {percentLabel(hilConfidence, 1)}
+              </dd>
+            </div>
+            <div className="llm-dialog__fact">
+              <dt className="llm-dialog__fact-label">大 · 細</dt>
+              <dd className="llm-dialog__fact-value llm-dialog__probabilities">
+                {hasHilProbs ? (
+                  <>
+                    <span>大 {probabilityLabel(hilProbs?.H)}</span>
+                    <span>細 {probabilityLabel(hilProbs?.L)}</span>
+                  </>
+                ) : (
+                  <span>—</span>
+                )}
+              </dd>
+            </div>
+          </dl>
+          {hil.reasoning?.trim() ? (
+            <p className="llm-dialog__prose">{hil.reasoning.trim()}</p>
+          ) : null}
+        </>
+      ) : null}
+    </>
   );
 }
 
@@ -252,6 +314,17 @@ function AnalystTable({ run }: { run: LlmResearchRun }) {
                 ) : (
                   <span className="cell-muted">—</span>
                 )}
+                {finding?.totals_direction &&
+                finding.totals_direction !== "abstain" ? (
+                  <span className="subline mono">
+                    大小:{" "}
+                    {finding.totals_direction === "H"
+                      ? "大"
+                      : finding.totals_direction === "L"
+                        ? "細"
+                        : "中性"}
+                  </span>
+                ) : null}
               </td>
               <td data-label="信心" className="num">
                 {confidence === null ? "—" : `${(confidence * 100).toFixed(0)}%`}
@@ -267,23 +340,42 @@ function AnalystTable({ run }: { run: LlmResearchRun }) {
   );
 }
 
-function RiskDecision({ risk }: { risk: LlmResearchRisk | null }) {
+function RiskBlock({
+  title,
+  risk,
+  emptyMessage,
+  isHil = false,
+}: {
+  title?: string;
+  risk: (LlmResearchRisk & { line?: string | null; expected_value?: Numeric }) | null;
+  emptyMessage: string;
+  isHil?: boolean;
+}) {
   if (!risk) {
     return (
-      <p className="llm-dialog__notice">
-        未進入風控（分析階段中止或 main agent 棄權）
-      </p>
+      <>
+        {title ? <p className="llm-dialog__subtitle">{title}</p> : null}
+        <p className="llm-dialog__notice">{emptyMessage}</p>
+      </>
     );
   }
   const facts: Array<{ label: string; value: string }> = [];
   if (risk.reason?.trim()) facts.push({ label: "原因", value: risk.reason.trim() });
+  if (risk.line?.trim()) facts.push({ label: "盤口", value: risk.line.trim() });
   if (risk.selection?.trim()) {
-    facts.push({ label: "選擇", value: risk.selection.trim() });
+    facts.push({
+      label: "選擇",
+      value: isHil
+        ? formatHilSelectionLabel(risk.selection)
+        : risk.selection.trim(),
+    });
   }
   const stake = asNumber(risk.stake);
   if (stake !== null) facts.push({ label: "注碼", value: formatNumber(stake, 2) });
   const odds = asNumber(risk.odds);
   if (odds !== null) facts.push({ label: "賠率", value: formatNumber(odds, 2) });
+  const ev = asNumber(risk.expected_value);
+  if (ev !== null) facts.push({ label: "EV", value: percentLabel(ev, 2) });
   if (risk.paper_bet_id?.trim()) {
     facts.push({ label: "紙上注單", value: risk.paper_bet_id.trim() });
   }
@@ -293,6 +385,7 @@ function RiskDecision({ risk }: { risk: LlmResearchRisk | null }) {
   }
   return (
     <>
+      {title ? <p className="llm-dialog__subtitle">{title}</p> : null}
       <p
         className={
           risk.accepted
@@ -311,6 +404,27 @@ function RiskDecision({ risk }: { risk: LlmResearchRisk | null }) {
             </div>
           ))}
         </dl>
+      ) : null}
+    </>
+  );
+}
+
+function RiskDecision({ run }: { run: LlmResearchRun }) {
+  const showHil = Boolean(run.hil_risk || run.hil_decision);
+  return (
+    <>
+      <RiskBlock
+        title={showHil ? "HAD 風控" : undefined}
+        risk={run.risk ?? null}
+        emptyMessage="未進入 HAD 風控（分析階段中止或 main agent 棄權）"
+      />
+      {showHil ? (
+        <RiskBlock
+          title="HIL 風控"
+          risk={run.hil_risk ?? null}
+          emptyMessage="未進入 HIL 風控（無合資格半球盤或 main agent 棄權）"
+          isHil
+        />
       ) : null}
     </>
   );
@@ -494,7 +608,7 @@ export function LlmRunDialog({
 
                 <section className="llm-dialog__section">
                   <h3 className="llm-dialog__section-title">風控決定</h3>
-                  <RiskDecision risk={loadedRun.risk ?? null} />
+                  <RiskDecision run={loadedRun} />
                 </section>
 
                 <footer className="llm-dialog__meta">

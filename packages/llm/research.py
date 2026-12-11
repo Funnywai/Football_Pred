@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 PROBABILITY_TOLERANCE = Decimal("0.001")
 HAD_OUTCOMES = ("H", "D", "A")
+HIL_OUTCOMES = ("H", "L")
 
 
 class ResearchFinding(BaseModel):
@@ -18,6 +19,7 @@ class ResearchFinding(BaseModel):
     key_findings: list[str] = Field(default_factory=list)
     confidence: Decimal = Field(ge=0, le=1)
     direction: Literal["H", "D", "A", "neutral", "abstain"] = "neutral"
+    totals_direction: Literal["H", "L", "neutral", "abstain"] = "neutral"
     evidence_refs: list[str] = Field(default_factory=list)
     uncertainties: list[str] = Field(default_factory=list)
     abstain: bool = False
@@ -39,6 +41,50 @@ class ResearchFinding(BaseModel):
         return self
 
 
+class HilDecision(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    line: str | None = None
+    probabilities: dict[Literal["H", "L"], Decimal] | None = None
+    recommended_side: Literal["H", "L", "abstain"] = "abstain"
+    recommended_stake_pct: Decimal = Field(default=Decimal(0), ge=0, le=1)
+    confidence: Decimal = Field(default=Decimal(0), ge=0, le=1)
+    reasoning: str = ""
+    abstain: bool = True
+    abstain_reason: str | None = None
+
+    @field_validator("probabilities")
+    @classmethod
+    def validate_probabilities(
+        cls, value: Mapping[str, Decimal] | None
+    ) -> dict[Literal["H", "L"], Decimal] | None:
+        if value is None:
+            return None
+        if set(value) != set(HIL_OUTCOMES):
+            raise ValueError("HIL probabilities must contain exactly H and L")
+        if any(probability < 0 or probability > 1 for probability in value.values()):
+            raise ValueError("HIL probabilities must be between 0 and 1")
+        if abs(sum(value.values(), Decimal(0)) - Decimal(1)) > PROBABILITY_TOLERANCE:
+            raise ValueError("HIL probabilities must sum to 1")
+        return {"H": value["H"], "L": value["L"]}
+
+    @model_validator(mode="after")
+    def abstain_is_consistent(self) -> HilDecision:
+        if self.abstain:
+            if self.recommended_side != "abstain":
+                raise ValueError("abstaining HIL decision must use recommended_side=abstain")
+            if self.recommended_stake_pct != 0:
+                raise ValueError("abstaining HIL decision must use stake_pct=0")
+            return self
+        if self.probabilities is None:
+            raise ValueError("non-abstaining HIL decision must include probabilities")
+        if not (self.line or "").strip():
+            raise ValueError("non-abstaining HIL decision must include line")
+        if self.recommended_side not in HIL_OUTCOMES:
+            raise ValueError("non-abstaining HIL decision must recommend H or L")
+        return self
+
+
 class MainAgentDecision(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -50,6 +96,7 @@ class MainAgentDecision(BaseModel):
     evidence_refs: list[str] = Field(default_factory=list)
     abstain: bool = False
     abstain_reason: str | None = None
+    hil: HilDecision | None = None
 
     @field_validator("probabilities")
     @classmethod

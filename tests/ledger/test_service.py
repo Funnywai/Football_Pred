@@ -62,13 +62,14 @@ def _request(
     bet_intent_key: str = "bet-1",
     stake="100.00",
     market: MarketType = MarketType.HAD,
+    line_key: str = "0.0",
     selection: Side = Side.H,
     odds="2.00",
 ) -> PlaceBetRequest:
     return PlaceBetRequest(
         match_id=match_id,
         market=market,
-        line_key="0.0",
+        line_key=line_key,
         selection=selection,
         odds_decimal=D(odds),
         stake=D(stake),
@@ -419,7 +420,39 @@ def test_place_bet_rejects_non_had_market_for_g1(session):
         ledger.place_bet(
             _request(match.id, market=MarketType.HDC, selection=Side.H)
         )
+    with pytest.raises(UnsupportedMarket):
+        ledger.place_bet(
+            _request(match.id, market=MarketType.HIL, selection=Side.H, line_key="2.5")
+        )
     assert session.query(PaperBet).count() == 0
+
+
+def test_place_bet_scopes_llm_hil_experiment_to_hil_only(session):
+    from packages.ledger.experiments import create_next_experiment
+
+    match = _match(session)
+    hil_exp = create_next_experiment(
+        session,
+        label="llm-assistant-hil-v1",
+        model_version="llm-assistant-hil-v1",
+        strategy_version="llm-assistant-hil-g1",
+        lane="llm-hil",
+    )
+    ledger = LedgerService(session, experiment_id=hil_exp.id)
+    with pytest.raises(UnsupportedMarket):
+        ledger.place_bet(_request(match.id, market=MarketType.HAD, selection=Side.H))
+    bet = ledger.place_bet(
+        _request(
+            match.id,
+            market=MarketType.HIL,
+            selection=Side.H,
+            line_key="2.5",
+            decision_slot_key=f"hil-slot:{match.id}",
+            bet_intent_key=f"hil-intent:{match.id}",
+        )
+    )
+    assert bet.market is MarketType.HIL
+    assert bet.line_key == "2.5"
 
 
 def test_place_bet_rejects_blank_idempotency_keys(session):

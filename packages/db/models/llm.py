@@ -145,6 +145,8 @@ class LlmResearchRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     confidence: Mapped[Decimal | None] = mapped_column(Numeric(8, 6))
     abstain: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     risk: Mapped[dict[str, object] | None] = mapped_column(json_type())
+    hil_decision: Mapped[dict[str, object] | None] = mapped_column(json_type())
+    hil_risk: Mapped[dict[str, object] | None] = mapped_column(json_type())
     raw_response: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
 
@@ -166,6 +168,7 @@ class LlmResearchFinding(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     confidence: Mapped[Decimal | None] = mapped_column(Numeric(8, 6))
     direction: Mapped[str | None] = mapped_column(String(16))
+    totals_direction: Mapped[str | None] = mapped_column(String(16))
     evidence_refs: Mapped[list[str]] = mapped_column(json_type(), default=list, nullable=False)
     uncertainties: Mapped[list[str]] = mapped_column(json_type(), default=list, nullable=False)
     abstain: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

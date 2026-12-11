@@ -25,17 +25,28 @@ export async function getLlmEquity(): Promise<EndpointResult<Equity>> {
   return getJson<Equity>("/llm/equity", "object");
 }
 
+export async function getLlmHilBets(): Promise<EndpointResult<Bet[]>> {
+  return getJson<Bet[]>("/llm/bets?lane=llm-hil&limit=500", "array");
+}
+
+export async function getLlmHilEquity(): Promise<EndpointResult<Equity>> {
+  return getJson<Equity>("/llm/equity?lane=llm-hil", "object");
+}
+
 export async function getLlmResearchRuns(): Promise<EndpointResult<LlmResearchRun[]>> {
   return getJson<LlmResearchRun[]>("/llm/research-runs?limit=200", "array");
 }
 
 export async function getLlmPageData() {
-  const [status, predictions, bets, equity, researchRuns] = await Promise.all([
-    getLlmStatus(),
-    getLlmPredictions(),
-    getLlmBets(),
-    getLlmEquity(),
-    getLlmResearchRuns(),
-  ]);
-  return { status, predictions, bets, equity, researchRuns };
+  const [status, predictions, bets, equity, hilBets, hilEquity, researchRuns] =
+    await Promise.all([
+      getLlmStatus(),
+      getLlmPredictions(),
+      getLlmBets(),
+      getLlmEquity(),
+      getLlmHilBets(),
+      getLlmHilEquity(),
+      getLlmResearchRuns(),
+    ]);
+  return { status, predictions, bets, equity, hilBets, hilEquity, researchRuns };
 }

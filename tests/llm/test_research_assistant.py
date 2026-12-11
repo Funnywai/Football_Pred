@@ -591,3 +591,491 @@ def test_evidence_packet_v3_includes_devig_movement_players_and_role_slicing():
     finally:
         session.close()
         engine.dispose()
+
+
+def _seed_hil_snapshot(
+    session,
+    match: Match,
+    *,
+    line: str = "2.5",
+    over_odds: str = "2.05",
+    under_odds: str = "1.80",
+    is_main: bool = True,
+    snapshot_at: datetime | None = None,
+) -> OddsSnapshot:
+    snap = OddsSnapshot(
+        match_id=match.id,
+        market=MarketType.HIL,
+        snapshot_kind=SnapshotKind.T30M,
+        snapshot_at=snapshot_at or NOW,
+        query_version="test",
+        payload_hash=f"hil-{line}-{is_main}-{over_odds}-{snapshot_at}",
+        run_id="hil-run",
+    )
+    session.add(snap)
+    session.flush()
+    for idx, (side, price) in enumerate(((Side.H, over_odds), (Side.L, under_odds))):
+        session.add(
+            MarketLine(
+                snapshot_id=snap.id,
+                odds_type=MarketType.HIL,
+                condition_raw=line,
+                line_index=idx,
+                side=side,
+                odds_decimal=D(price),
+                pool_status="SELLINGSTARTED",
+                line_status="AVAILABLE",
+                is_main=is_main,
+                offer_early_settlement=False,
+            )
+        )
+    session.commit()
+    return snap
+
+
+def _finding_with_totals(agent_id: str, ref: str, totals_direction: str = "H") -> str:
+    return json.dumps(
+        {
+            "agent_id": agent_id,
+            "summary": f"{agent_id} summary",
+            "key_findings": ["finding"],
+            "confidence": 0.7,
+            "direction": "H",
+            "totals_direction": totals_direction,
+            "evidence_refs": [ref],
+            "uncertainties": [],
+            "abstain": False,
+            "abstain_reason": None,
+        }
+    )
+
+
+def test_assistant_runs_dual_had_and_isolated_hil_lane():
+    from packages.db.models import (
+        BankrollAccount,
+        DecisionLog,
+        LedgerExperiment,
+        ModelPrediction,
+    )
+
+    engine, session = _session()
+    try:
+        match, _had_snap = _seed(session)
+        hil_snap = _seed_hil_snapshot(session, match, line="2.5", over_odds="2.05", under_odds="1.80")
+        refs = [f"match:{match.id}", f"odds:{hil_snap.id}"]
+        responses = [
+            _finding_with_totals(agent_id, f"match:{match.id}", totals_direction="H")
+            for agent_id, _name, _scope in ROLE_AGENTS
+        ]
+        responses.append(
+            json.dumps(
+                {
+                    "report": {
+                        "summary": "Home and Over setup.",
+                        "key_findings": ["attacking lineups"],
+                        "market_view": "HAD and HIL edges present",
+                        "risks": ["rotation risk"],
+                        "reasoning": "high tempo",
+                    },
+                    "probabilities": {"H": 0.5, "D": 0.3, "A": 0.2},
+                    "recommended_side": "H",
+                    "recommended_stake_pct": 0.01,
+                    "confidence": 0.7,
+                    "evidence_refs": refs,
+                    "abstain": False,
+                    "abstain_reason": None,
+                    "hil": {
+                        "line": "2.5",
+                        "probabilities": {"H": 0.58, "L": 0.42},
+                        "recommended_side": "H",
+                        "recommended_stake_pct": 0.01,
+                        "confidence": 0.68,
+                        "reasoning": "兩隊主力進攻線悉數先發且近期 xG 偏高。",
+                        "abstain": False,
+                        "abstain_reason": None,
+                    },
+                }
+            )
+        )
+        result = run_llm_research_assistant(
+            session,
+            match.id,
+            provider=MockProvider(responses),
+            as_of=NOW,
+            max_workers=1,
+        )
+
+        assert result["status"] == "bet"
+        assert result["paper_bet_id"] is not None
+        assert result["hil_decision"]["line"] == "2.5"
+        assert result["hil_decision"]["recommended_side"] == "H"
+        assert result["hil_risk"]["accepted"] is True
+        assert result["hil_risk"]["line"] == "2.5"
+        assert result["hil_risk"]["selection"] == "H"
+        assert result["hil_risk"]["paper_bet_id"] is not None
+
+        exps = {
+            exp.lane: exp
+            for exp in session.scalars(select(LedgerExperiment)).all()
+        }
+        assert set(exps) == {"llm", "llm-hil"}
+        assert exps["llm"].id != exps["llm-hil"].id
+        assert len(session.scalars(select(BankrollAccount)).all()) == 2
+
+        bets = list(session.scalars(select(PaperBet)).all())
+        assert len(bets) == 2
+        by_market = {bet.market: bet for bet in bets}
+        assert by_market[MarketType.HAD].experiment_id == exps["llm"].id
+        assert by_market[MarketType.HIL].experiment_id == exps["llm-hil"].id
+        assert by_market[MarketType.HIL].line_key == "2.5"
+        assert by_market[MarketType.HIL].selection == Side.H
+        assert by_market[MarketType.HAD].decision_slot_key != by_market[MarketType.HIL].decision_slot_key
+
+        preds = list(
+            session.scalars(
+                select(ModelPrediction).where(ModelPrediction.match_id == match.id)
+            ).all()
+        )
+        assert len(preds) == 5
+        assert {p.model_version for p in preds} == {
+            "llm-assistant-v3",
+            "llm-assistant-hil-v1",
+        }
+        hil_preds = [p for p in preds if p.market == MarketType.HIL]
+        assert len(hil_preds) == 2
+        assert {p.line_key for p in hil_preds} == {"2.5"}
+
+        logs = list(
+            session.scalars(select(DecisionLog).where(DecisionLog.match_id == match.id)).all()
+        )
+        assert len(logs) == 2
+
+        db_findings = list(session.scalars(select(LlmResearchFinding)).all())
+        assert all(f.totals_direction == "H" for f in db_findings)
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_assistant_places_hil_bet_when_had_abstains_and_settles_isolated():
+    from packages.db.models import BankrollAccount, LedgerExperiment
+    from packages.domain.enums import BetStatus
+    from packages.ledger.service import LedgerService
+
+    engine, session = _session()
+    try:
+        match, _had_snap = _seed(session)
+        _seed_hil_snapshot(session, match, line="3.5", over_odds="2.20", under_odds="1.70")
+        refs = [f"match:{match.id}"]
+        responses = [
+            _finding_with_totals(agent_id, refs[0], totals_direction="L")
+            for agent_id, _name, _scope in ROLE_AGENTS
+        ]
+        responses.append(
+            json.dumps(
+                {
+                    "report": {
+                        "summary": "HAD uncertain, HIL Under 3.5 has edge.",
+                        "key_findings": ["defensive setup"],
+                        "market_view": "HAD fair, HIL Under overpriced",
+                        "risks": ["late goal variance"],
+                        "reasoning": "HAD abstain, HIL Under",
+                    },
+                    "probabilities": {"H": 0.4, "D": 0.3, "A": 0.3},
+                    "recommended_side": "abstain",
+                    "recommended_stake_pct": 0.0,
+                    "confidence": 0.55,
+                    "evidence_refs": refs,
+                    "abstain": True,
+                    "abstain_reason": "HAD edge unclear",
+                    "hil": {
+                        "line": "3.5",
+                        "probabilities": {"H": 0.32, "L": 0.68},
+                        "recommended_side": "L",
+                        "recommended_stake_pct": 0.01,
+                        "confidence": 0.72,
+                        "reasoning": "低位防守陣容壓低總進球預期。",
+                        "abstain": False,
+                        "abstain_reason": None,
+                    },
+                }
+            )
+        )
+        result = run_llm_research_assistant(
+            session,
+            match.id,
+            provider=MockProvider(responses),
+            as_of=NOW,
+            max_workers=1,
+        )
+
+        assert result["status"] == "abstained"
+        assert result["paper_bet_id"] is None
+        assert result["hil_risk"]["accepted"] is True
+        assert result["hil_risk"]["selection"] == "L"
+        assert result["hil_risk"]["line"] == "3.5"
+
+        had_exp = session.scalar(
+            select(LedgerExperiment).where(LedgerExperiment.lane == "llm")
+        )
+        hil_exp = session.scalar(
+            select(LedgerExperiment).where(LedgerExperiment.lane == "llm-hil")
+        )
+        assert had_exp is not None and hil_exp is not None
+        had_account = session.scalar(
+            select(BankrollAccount).where(BankrollAccount.account_id == had_exp.account_id)
+        )
+        hil_account = session.scalar(
+            select(BankrollAccount).where(BankrollAccount.account_id == hil_exp.account_id)
+        )
+        assert had_account is not None and hil_account is not None
+        assert had_account.reserved_stake == D("0.00")
+        assert hil_account.reserved_stake > D("0.00")
+
+        hil_bet = session.scalar(
+            select(PaperBet).where(PaperBet.experiment_id == hil_exp.id)
+        )
+        assert hil_bet is not None
+        settlement = LedgerService(session, experiment_id=hil_exp.id).settle_paper_bet(
+            hil_bet.id,
+            home_goals_90=1,
+            away_goals_90=1,
+            refunded_markets=frozenset(),
+            payout_confirmed=True,
+            hk_result_ref="hkjc-test",
+            closing_odds=D("1.65"),
+            final_probability=D("0.68"),
+        )
+        session.flush()
+        assert settlement.result_status == BetStatus.WON
+        assert had_account.bankroll_balance == had_exp.initial_bankroll
+        assert hil_account.bankroll_balance > hil_exp.initial_bankroll
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_hil_risk_gates_reject_invalid_lines_stale_odds_and_bad_edges():
+    from packages.llm.evidence import build_evidence_packet
+    from packages.llm.research import HilDecision
+    from packages.llm.risk import apply_hil_research_risk
+
+    engine, session = _session()
+    try:
+        match, _had_snap = _seed(session)
+        # 1. Split line rejected
+        _seed_hil_snapshot(session, match, line="2.5/3.0", is_main=True)
+        packet, _ = build_evidence_packet(session, match.id, as_of=NOW, stage="T-30m")
+        hil = HilDecision(
+            line="2.5/3.0",
+            probabilities={"H": D("0.60"), "L": D("0.40")},
+            recommended_side="H",
+            recommended_stake_pct=D("0.01"),
+            confidence=D("0.7"),
+            abstain=False,
+        )
+        outcome = apply_hil_research_risk(
+            session, match=match, packet=packet, hil=hil, stage="T-30m"
+        )
+        assert not outcome.accepted
+        assert "single half-goal line" in outcome.reason
+
+        # 2. Non-main single-half line rejected
+        _seed_hil_snapshot(
+            session,
+            match,
+            line="2.5",
+            is_main=False,
+            snapshot_at=NOW + timedelta(seconds=1),
+        )
+        packet, _ = build_evidence_packet(
+            session, match.id, as_of=NOW + timedelta(seconds=2), stage="T-30m"
+        )
+        outcome = apply_hil_research_risk(
+            session,
+            match=match,
+            packet=packet,
+            hil=hil.model_copy(update={"line": "2.5"}),
+            stage="T-30m",
+        )
+        assert not outcome.accepted
+        assert "main line" in outcome.reason
+
+        # 3. Line mismatch rejected
+        _seed_hil_snapshot(
+            session,
+            match,
+            line="2.5",
+            is_main=True,
+            snapshot_at=NOW + timedelta(seconds=3),
+        )
+        packet, _ = build_evidence_packet(
+            session, match.id, as_of=NOW + timedelta(seconds=4), stage="T-30m"
+        )
+        outcome = apply_hil_research_risk(
+            session,
+            match=match,
+            packet=packet,
+            hil=hil.model_copy(update={"line": "3.5"}),
+            stage="T-30m",
+        )
+        assert not outcome.accepted
+        assert "mismatch" in outcome.reason
+
+        # 4. Stale odds (> 600s) rejected
+        stale_packet, _ = build_evidence_packet(
+            session, match.id, as_of=NOW + timedelta(seconds=700), stage="T-30m"
+        )
+        outcome = apply_hil_research_risk(
+            session,
+            match=match,
+            packet=stale_packet,
+            hil=hil.model_copy(update={"line": "2.5"}),
+            stage="T-30m",
+        )
+        assert not outcome.accepted
+        assert "stale" in outcome.reason
+
+        # 5. Negative/low EV rejected; 6. Odds > MAX_ODDS rejected; 7. Low win prob rejected
+        outcome_low_ev = apply_hil_research_risk(
+            session,
+            match=match,
+            packet=packet,
+            hil=hil.model_copy(
+                update={"line": "2.5", "probabilities": {"H": D("0.45"), "L": D("0.55")}}
+            ),
+            stage="T-30m",
+        )
+        assert not outcome_low_ev.accepted
+        assert "below minimum edge" in outcome_low_ev.reason
+
+        _seed_hil_snapshot(
+            session,
+            match,
+            line="4.5",
+            over_odds="4.50",
+            under_odds="1.20",
+            is_main=True,
+            snapshot_at=NOW + timedelta(seconds=5),
+        )
+        high_odds_packet, _ = build_evidence_packet(
+            session, match.id, as_of=NOW + timedelta(seconds=6), stage="T-30m"
+        )
+        outcome_max_odds = apply_hil_research_risk(
+            session,
+            match=match,
+            packet=high_odds_packet,
+            hil=hil.model_copy(
+                update={
+                    "line": "4.5",
+                    "probabilities": {"H": D("0.25"), "L": D("0.75")},
+                }
+            ),
+            stage="T-30m",
+        )
+        assert not outcome_max_odds.accepted
+        assert "max odds" in outcome_max_odds.reason
+
+        _seed_hil_snapshot(
+            session,
+            match,
+            line="4.5",
+            over_odds="3.80",
+            under_odds="1.25",
+            is_main=True,
+            snapshot_at=NOW + timedelta(seconds=7),
+        )
+        low_prob_packet, _ = build_evidence_packet(
+            session, match.id, as_of=NOW + timedelta(seconds=8), stage="T-30m"
+        )
+        outcome_min_prob = apply_hil_research_risk(
+            session,
+            match=match,
+            packet=low_prob_packet,
+            hil=hil.model_copy(
+                update={
+                    "line": "4.5",
+                    "probabilities": {"H": D("0.275"), "L": D("0.725")},
+                }
+            ),
+            stage="T-30m",
+        )
+        assert not outcome_min_prob.accepted
+        assert "below minimum" in outcome_min_prob.reason
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_hil_abstain_with_probabilities_records_calibration_without_bet():
+    from packages.db.models import DecisionLog, LedgerExperiment, ModelPrediction
+
+    engine, session = _session()
+    try:
+        match, _had_snap = _seed(session)
+        _seed_hil_snapshot(session, match, line="2.5")
+        refs = [f"match:{match.id}"]
+        responses = [
+            _finding_with_totals(agent_id, refs[0], totals_direction="neutral")
+            for agent_id, _name, _scope in ROLE_AGENTS
+        ]
+        responses.append(
+            json.dumps(
+                {
+                    "report": {
+                        "summary": "Balanced match.",
+                        "key_findings": ["neutral"],
+                        "market_view": "market efficient",
+                        "risks": ["none"],
+                        "reasoning": "no clear edge",
+                    },
+                    "probabilities": {"H": 0.4, "D": 0.3, "A": 0.3},
+                    "recommended_side": "abstain",
+                    "recommended_stake_pct": 0.0,
+                    "confidence": 0.5,
+                    "evidence_refs": refs,
+                    "abstain": True,
+                    "abstain_reason": "HAD market efficient",
+                    "hil": {
+                        "line": "2.5",
+                        "probabilities": {"H": 0.52, "L": 0.48},
+                        "recommended_side": "abstain",
+                        "recommended_stake_pct": 0.0,
+                        "confidence": 0.5,
+                        "reasoning": "盤口與期望總進球接近，放棄下注。",
+                        "abstain": True,
+                        "abstain_reason": "HIL market efficient",
+                    },
+                }
+            )
+        )
+        result = run_llm_research_assistant(
+            session,
+            match.id,
+            provider=MockProvider(responses),
+            as_of=NOW,
+            max_workers=1,
+        )
+
+        assert result["hil_risk"] is None
+        assert session.scalar(select(PaperBet)) is None
+        hil_exp = session.scalar(
+            select(LedgerExperiment).where(LedgerExperiment.lane == "llm-hil")
+        )
+        assert hil_exp is not None
+        hil_preds = list(
+            session.scalars(
+                select(ModelPrediction).where(
+                    ModelPrediction.match_id == match.id,
+                    ModelPrediction.market == MarketType.HIL,
+                )
+            ).all()
+        )
+        assert len(hil_preds) == 2
+        assert {p.line_key for p in hil_preds} == {"2.5"}
+        assert session.scalar(
+            select(DecisionLog).where(DecisionLog.experiment_id == hil_exp.id)
+        ) is not None
+    finally:
+        session.close()
+        engine.dispose()

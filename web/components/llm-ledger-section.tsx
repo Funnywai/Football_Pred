@@ -87,30 +87,117 @@ function summarize(bets: Bet[]) {
   };
 }
 
+function formatBetSelection(bet: Bet): string {
+  const selection = bet.selection?.trim();
+  if (!selection) return "—";
+  if ((bet.market ?? "").toUpperCase() === "HIL") {
+    if (selection.toUpperCase() === "H") return "大 (H)";
+    if (selection.toUpperCase() === "L") return "細 (L)";
+  }
+  return selection;
+}
+
+function LaneLedgerSummary({
+  tag,
+  secondary = false,
+  bets,
+  unavailable,
+  currency,
+}: {
+  tag: string;
+  secondary?: boolean;
+  bets: Bet[];
+  unavailable: boolean;
+  currency: string;
+}) {
+  const summary = summarize(bets);
+  const netTone = profitTone(summary.profit);
+  return (
+    <div
+      className="ledger-summary ledger-summary--lane"
+      role="group"
+      aria-label={`${tag} ledger totals`}
+    >
+      <span className={secondary ? "lane-tag lane-tag--v2" : "lane-tag"}>
+        {tag}
+      </span>
+      <div className="ledger-summary__item">
+        <span>Stake in window</span>
+        <b>{unavailable || bets.length === 0 ? "—" : formatMoney(summary.staked, currency)}</b>
+      </div>
+      <div className="ledger-summary__item">
+        <span>Realised P/L</span>
+        <b className={`text-${netTone}`}>
+          {unavailable || bets.length === 0 ? "—" : formatSignedMoney(summary.profit, currency)}
+        </b>
+      </div>
+      <div className="ledger-summary__item">
+        <span>Open</span>
+        <b>{unavailable ? "—" : formatNumber(summary.open)}</b>
+      </div>
+      <div className="ledger-summary__item">
+        <span>Settled</span>
+        <b>{unavailable ? "—" : formatNumber(summary.settled)}</b>
+      </div>
+    </div>
+  );
+}
+
 export function LlmLedgerSection({
   ledger,
+  hilLedger = null,
   betsResult,
   equityResult,
+  hilBetsResult,
+  hilEquityResult,
 }: {
   ledger: LlmLedger | null;
+  hilLedger?: LlmLedger | null;
   betsResult: EndpointResult<Bet[]>;
   equityResult: EndpointResult<Equity>;
+  hilBetsResult?: EndpointResult<Bet[]>;
+  hilEquityResult?: EndpointResult<Equity>;
 }) {
-  const bets = useMemo(
-    () => (Array.isArray(betsResult.data) ? betsResult.data : []),
+  const hadBets = useMemo(
+    () =>
+      (Array.isArray(betsResult.data) ? betsResult.data : []).map((bet) => ({
+        ...bet,
+        lane: bet.lane ?? "llm",
+      })),
     [betsResult.data],
   );
+  const rawHilBets = hilBetsResult?.data;
+  const hilBets = useMemo(
+    () =>
+      (Array.isArray(rawHilBets) ? rawHilBets : []).map((bet) => ({
+        ...bet,
+        lane: bet.lane ?? "llm-hil",
+      })),
+    [rawHilBets],
+  );
+  const bets = useMemo(() => [...hadBets, ...hilBets], [hadBets, hilBets]);
   const equity = equityResult.data;
-  const currency = ledger?.currency?.trim() || "HKD";
+  const hilEquity = hilEquityResult?.data ?? null;
+  const currency =
+    ledger?.currency?.trim() || hilLedger?.currency?.trim() || "HKD";
   const [query, setQuery] = useState("");
+  const [laneFilter, setLaneFilter] = useState<"all" | "llm" | "llm-hil">("all");
   const [dayIndex, setDayIndex] = useState(0);
+
+  const laneFiltered = useMemo(
+    () =>
+      laneFilter === "all"
+        ? bets
+        : bets.filter((bet) => (bet.lane ?? "llm") === laneFilter),
+    [bets, laneFilter],
+  );
 
   const sorted = useMemo(
     () =>
-      [...bets].sort((left, right) =>
+      [...laneFiltered].sort((left, right) =>
         (right.placed_at ?? "").localeCompare(left.placed_at ?? ""),
       ),
-    [bets],
+    [laneFiltered],
   );
   const dayKeys = useMemo(
     () =>
@@ -135,85 +222,102 @@ export function LlmLedgerSection({
     const needle = query.trim().toLowerCase();
     if (!needle) return dayBets;
     return dayBets.filter((bet) =>
-      [bet.home_team, bet.away_team, bet.competition, bet.market, bet.selection, bet.status, bet.model_version]
+      [
+        bet.home_team,
+        bet.away_team,
+        bet.competition,
+        bet.market,
+        bet.selection,
+        bet.line_key,
+        bet.status,
+        bet.model_version,
+        bet.lane,
+      ]
         .filter(Boolean)
         .some((value) => String(value).toLowerCase().includes(needle)),
     );
   }, [dayBets, query]);
   const visibleBets = filtered.slice(0, PAGE_SIZE);
-  const summary = summarize(bets);
-  const netTone = profitTone(summary.profit);
   const observations = Array.isArray(equity?.points)
     ? equity.points.filter((point) => point.t).length
     : 0;
+  const hilObservations = Array.isArray(hilEquity?.points)
+    ? hilEquity.points.filter((point) => point.t).length
+    : 0;
+  const totalObservations = observations + hilObservations;
+  const equityError = Boolean(equityResult.error && hilEquityResult?.error);
 
   return (
     <section id="llm-paper-ledger" className="section" aria-labelledby="llm-paper-ledger-title">
       <SectionHeader
         index="03"
-        kicker="Separate paper account"
+        kicker="Separate paper accounts"
         title="Paper Ledger"
         meta={
-          betsResult.error || equityResult.error
+          betsResult.error || equityResult.error || hilBetsResult?.error
             ? "ledger partially unavailable"
-            : `${bets.length} ${bets.length === 1 ? "bet" : "bets"} · LLM lane`
+            : `${hadBets.length} HAD · ${hilBets.length} HIL`
         }
       />
 
       {betsResult.error ? (
-        <DataWarning label="LLM bets" endpoint="/llm/bets" error={betsResult.error} />
+        <DataWarning label="LLM HAD bets" endpoint="/llm/bets" error={betsResult.error} />
+      ) : null}
+      {hilBetsResult?.error ? (
+        <DataWarning
+          label="LLM HIL bets"
+          endpoint="/llm/bets?lane=llm-hil"
+          error={hilBetsResult.error}
+        />
       ) : null}
       {equityResult.error ? (
-        <DataWarning label="LLM equity" endpoint="/llm/equity" error={equityResult.error} />
+        <DataWarning label="LLM HAD equity" endpoint="/llm/equity" error={equityResult.error} />
       ) : null}
 
       <Panel
         title="Equity curve"
-        kicker="LLM bankroll over time"
+        kicker="LLM HAD & HIL bankroll over time"
         meta={
-          equityResult.error
+          equityError
             ? "equity unavailable"
-            : observations > 0
-              ? `${observations} settled observation${observations === 1 ? "" : "s"}`
+            : totalObservations > 0
+              ? `${observations} HAD · ${hilObservations} HIL settled`
               : "no settled observations"
         }
       >
         <EquityChart
           equity={observations > 0 ? equity : null}
+          challengerEquity={hilObservations > 0 ? hilEquity : null}
           currency={currency}
-          unavailable={Boolean(equityResult.error)}
-          primaryLabel="LLM"
+          unavailable={equityError}
+          primaryLabel="LLM HAD"
+          secondaryLabel="LLM HIL"
         />
       </Panel>
 
-      <div className="ledger-summary" role="group" aria-label="LLM ledger totals">
-        <div className="ledger-summary__item">
-          <span>Stake in window</span>
-          <b>{betsResult.error || bets.length === 0 ? "—" : formatMoney(summary.staked, currency)}</b>
-        </div>
-        <div className="ledger-summary__item">
-          <span>Realised P/L</span>
-          <b className={`text-${netTone}`}>
-            {betsResult.error || bets.length === 0 ? "—" : formatSignedMoney(summary.profit, currency)}
-          </b>
-        </div>
-        <div className="ledger-summary__item">
-          <span>Open</span>
-          <b>{betsResult.error ? "—" : formatNumber(summary.open)}</b>
-        </div>
-        <div className="ledger-summary__item">
-          <span>Settled</span>
-          <b>{betsResult.error ? "—" : formatNumber(summary.settled)}</b>
-        </div>
+      <div className="ledger-summary-stack" role="group" aria-label="LLM ledger totals by lane">
+        <LaneLedgerSummary
+          tag="HAD"
+          bets={hadBets}
+          unavailable={Boolean(betsResult.error)}
+          currency={currency}
+        />
+        <LaneLedgerSummary
+          tag="HIL"
+          secondary
+          bets={hilBets}
+          unavailable={Boolean(hilBetsResult?.error)}
+          currency={currency}
+        />
       </div>
 
       <Panel
         title="Bet ledger"
-        kicker="LLM paper bets"
+        kicker="LLM HAD & HIL paper bets"
         meta={`${visibleBets.length} / ${dayBets.length} rows · ${PAGE_SIZE} max`}
         bodyClassName="panel__body--flush"
       >
-        <div className="ledger-toolbar">
+        <div className="ledger-toolbar llm-runs-toolbar">
           <label className="ledger-search">
             <span className="ledger-search__label">Search ledger</span>
             <input
@@ -224,9 +328,38 @@ export function LlmLedgerSection({
                 setQuery(event.target.value);
                 setDayIndex(0);
               }}
-              placeholder="Team, pick, status or model"
+              placeholder="Team, market, pick, status or model"
             />
           </label>
+          <div className="llm-filter">
+            <span className="llm-filter__label">Lane</span>
+            <div className="llm-filter__chips" role="group" aria-label="Filter bets by lane">
+              {(
+                [
+                  { id: "all", label: "All" },
+                  { id: "llm", label: "HAD" },
+                  { id: "llm-hil", label: "HIL" },
+                ] as const
+              ).map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  className={
+                    laneFilter === option.id
+                      ? "llm-filter__chip llm-filter__chip--active"
+                      : "llm-filter__chip"
+                  }
+                  aria-pressed={laneFilter === option.id}
+                  onClick={() => {
+                    setLaneFilter(option.id);
+                    setDayIndex(0);
+                  }}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <DayNavigator
             dayKey={selectedDay}
             dayIndex={dayIndex}
@@ -241,17 +374,17 @@ export function LlmLedgerSection({
 
         {visibleBets.length === 0 ? (
           <EmptyState>
-            {betsResult.error
+            {betsResult.error && hilBetsResult?.error
               ? "LLM bet rows could not be loaded."
-              : query.trim()
-                ? "No LLM bets match this search."
+              : query.trim() || laneFilter !== "all"
+                ? "No LLM bets match this filter."
                 : "No LLM paper bets have been placed yet."}
           </EmptyState>
         ) : (
           <TableFrame label="LLM paper bet ledger" wide>
             <table className="table--bets llm-bets-table">
               <caption className="sr-only">
-                LLM paper bet ledger including stake, settlement profit,
+                LLM HAD and HIL paper bet ledger including stake, settlement profit,
                 closing-line value and Brier score
               </caption>
               <thead>
@@ -274,7 +407,7 @@ export function LlmLedgerSection({
                   const profit = asNumber(bet.profit);
                   const tone = profitTone(profit);
                   return (
-                    <tr key={bet.bet_id ?? `${bet.match_id}-${bet.placed_at}`}>
+                    <tr key={bet.bet_id ?? `${bet.match_id}-${bet.market}-${bet.placed_at}`}>
                       <td className="cell-time">
                         <time dateTime={bet.placed_at ?? undefined}>
                           {formatDateTime(bet.placed_at)}
@@ -299,7 +432,7 @@ export function LlmLedgerSection({
                       <td>
                         <span className="selection">
                           <span className="selection__market">{bet.market ?? "—"}</span>
-                          <span className="selection__pick">{bet.selection ?? "—"}</span>
+                          <span className="selection__pick">{formatBetSelection(bet)}</span>
                         </span>
                         {bet.line_key ? <span className="subline mono">{bet.line_key}</span> : null}
                       </td>

@@ -46,16 +46,18 @@ export function EquityChart({
   currency,
   unavailable = false,
   primaryLabel = "V1",
+  secondaryLabel = "V2",
 }: {
   equity: Equity | null;
   challengerEquity?: Equity | null;
   currency: string;
   unavailable?: boolean;
   primaryLabel?: string;
+  secondaryLabel?: string;
 }) {
   const series = [
     buildSeries("v1", primaryLabel, "equity__line--v1", equity),
-    buildSeries("v2", "V2", "equity__line--v2", challengerEquity),
+    buildSeries("v2", secondaryLabel, "equity__line--v2", challengerEquity),
   ].filter((item): item is Series => item !== null);
 
   if (series.length === 0) {

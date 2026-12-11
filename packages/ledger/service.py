@@ -29,7 +29,7 @@ from packages.domain.errors import (
     SettlementInputError,
     UnsupportedMarket,
 )
-from packages.domain.markets import validate_side
+from packages.domain.markets import parse_condition_raw, validate_side
 from packages.ledger.metrics import (
     bankroll_curve,
     brier_score,
@@ -129,12 +129,15 @@ class LedgerService:
         self._fee_rate: Decimal = fee_rate
         self._account_id: str = account_id
         self._currency: str = currency
+        self._allowed_markets: frozenset[MarketType] = frozenset({MarketType.HAD})
         if experiment_id is not None:
             experiment = session.get(LedgerExperiment, experiment_id)
             if experiment is None:
                 raise ValueError(f"unknown ledger experiment {experiment_id}")
             self._initial = Decimal(str(experiment.initial_bankroll))
             self._account_id = experiment.account_id
+            if experiment.lane == "llm-hil":
+                self._allowed_markets = frozenset({MarketType.HIL})
         if not self._initial.is_finite() or self._initial < _ZERO:
             raise ValueError("initial_bankroll must be a non-negative finite Decimal")
 
@@ -311,11 +314,14 @@ class LedgerService:
         ):
             if not value.strip():
                 raise SettlementInputError(f"{name} must not be blank")
-        if request.market is not MarketType.HAD:
+        if request.market not in self._allowed_markets:
+            allowed = ", ".join(sorted(market.value for market in self._allowed_markets))
             raise UnsupportedMarket(
-                f"G1 paper betting only supports {MarketType.HAD.value}, got {request.market.value}"
+                f"lane paper betting only supports {allowed}, got {request.market.value}"
             )
         validate_side(request.market, request.selection)
+        if request.market is MarketType.HIL:
+            _ = parse_condition_raw(request.line_key)
         odds = request.odds_decimal
         if not odds.is_finite() or odds < MIN_ODDS:
             raise SettlementInputError(

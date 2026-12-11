@@ -23,6 +23,19 @@ function recommendationLabel(run: LlmResearchRun): string {
   return `${side} · ${stake === null ? "—" : `${(stake * 100).toFixed(2)}%`}`;
 }
 
+function hilRecommendationLabel(run: LlmResearchRun): string {
+  const hil = run.hil_decision;
+  if (!hil || hil.abstain) return "—";
+  const side = hil.recommended_side?.trim();
+  if (!side || side.toLowerCase() === "abstain") return "—";
+  const pick = side === "H" ? "O" : side === "L" ? "U" : side;
+  const line = hil.line?.trim();
+  const stake = asNumber(hil.recommended_stake_pct);
+  const stakePart = stake === null ? "" : ` · ${(stake * 100).toFixed(2)}%`;
+  const betMark = run.hil_risk?.accepted ? " ✓" : "";
+  return `${pick}${line ? ` ${line}` : ""}${stakePart}${betMark}`;
+}
+
 function AnalystsCell({ run }: { run: LlmResearchRun }) {
   const active = run.active_findings;
   const total = run.total_findings;
@@ -190,7 +203,8 @@ export function LlmRunsTable({ runs }: { runs: LlmResearchRun[] }) {
                 <th scope="col">Match</th>
                 <th scope="col">Comp</th>
                 <th scope="col">Status</th>
-                <th scope="col">Recommendation</th>
+                <th scope="col">HAD</th>
+                <th scope="col">HIL</th>
                 <th scope="col" className="num">
                   Analysts
                 </th>
@@ -213,6 +227,7 @@ export function LlmRunsTable({ runs }: { runs: LlmResearchRun[] }) {
                     <StatusTag status={run.status} />
                   </td>
                   <td className="mono">{recommendationLabel(run)}</td>
+                  <td className="mono">{hilRecommendationLabel(run)}</td>
                   <td className="num">
                     <AnalystsCell run={run} />
                   </td>

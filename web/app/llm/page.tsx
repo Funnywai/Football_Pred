@@ -28,6 +28,8 @@ export default async function LlmLabPage() {
     status: result,
     bets: betsResult,
     equity: equityResult,
+    hilBets: hilBetsResult,
+    hilEquity: hilEquityResult,
     researchRuns: researchRunsResult,
   } = await getLlmPageData();
   const data: LlmStatus | null = result.data;
@@ -95,8 +97,11 @@ export default async function LlmLabPage() {
         <LlmResearchSection runsResult={researchRunsResult} />
         <LlmLedgerSection
           ledger={data?.ledger ?? null}
+          hilLedger={data?.hil_ledger ?? null}
           betsResult={betsResult}
           equityResult={equityResult}
+          hilBetsResult={hilBetsResult}
+          hilEquityResult={hilEquityResult}
         />
       </main>
 

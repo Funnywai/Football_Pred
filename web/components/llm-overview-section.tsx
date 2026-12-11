@@ -59,6 +59,96 @@ function LlmKpi({
 }
 
 
+function LedgerLaneStrip({
+  badge,
+  title,
+  ledger,
+  predictionCount,
+  secondaryBadge = false,
+  ariaLabel,
+}: {
+  badge: string;
+  title: string;
+  ledger: LlmStatus["ledger"];
+  predictionCount?: number | null;
+  secondaryBadge?: boolean;
+  ariaLabel: string;
+}) {
+  const roi = asNumber(ledger?.roi);
+  const drawdown = asNumber(ledger?.max_drawdown);
+  const drawdownLabel =
+    drawdown === null
+      ? "—"
+      : Math.abs(drawdown) <= 1
+        ? formatPercent(drawdown)
+        : formatMoney(drawdown, ledger?.currency ?? "HKD");
+  const currency = ledger?.currency?.trim() || "HKD";
+
+  return (
+    <div className="kpi-lane">
+      <div className="kpi-lane__head">
+        <span
+          className={
+            secondaryBadge
+              ? "kpi-lane__badge kpi-lane__badge--v2"
+              : "kpi-lane__badge"
+          }
+        >
+          {badge}
+        </span>
+        <span>{title}</span>
+      </div>
+      <div className="kpi-strip llm-kpi-strip" role="group" aria-label={ariaLabel}>
+        <LlmKpi
+          label="Bankroll"
+          value={formatMoney(ledger?.bankroll, currency)}
+          hint={
+            ledger
+              ? `initial ${formatMoney(ledger?.initial_bankroll, currency)} · ${currency}`
+              : "not opened yet"
+          }
+        />
+        <LlmKpi
+          label="Available"
+          value={formatMoney(ledger?.available, currency)}
+          hint={`reserved ${formatMoney(ledger?.reserved, currency)}`}
+        />
+        <LlmKpi
+          label="ROI"
+          value={formatSignedRatioPercent(roi)}
+          tone={
+            roi === null
+              ? "muted"
+              : roi > 0
+                ? "positive"
+                : roi < 0
+                  ? "negative"
+                  : "neutral"
+          }
+          hint={`${formatMoney(ledger?.total_stake, currency)} staked`}
+        />
+        <LlmKpi
+          label="Open bets"
+          value={formatNumber(ledger?.pending_bets)}
+          unit="bets"
+          hint={`${formatNumber(ledger?.settled_bets)} settled`}
+          tone="accent"
+        />
+        <LlmKpi
+          label="Max DD"
+          value={drawdownLabel}
+          hint={
+            predictionCount !== undefined
+              ? `${countOrDash(predictionCount)} reports`
+              : `${ledger?.model_version ?? "llm-assistant-hil-v1"}`
+          }
+        />
+      </div>
+    </div>
+  );
+}
+
+
 export function LlmOverviewSection({
   result,
 }: {
@@ -67,6 +157,7 @@ export function LlmOverviewSection({
   const data = result.data;
   const counts = data?.counts;
   const ledger = data?.ledger ?? null;
+  const hilLedger = data?.hil_ledger ?? null;
   const allFixtures = useMemo(
     () => (Array.isArray(data?.next_fixtures) ? data.next_fixtures : []),
     [data],
@@ -95,15 +186,6 @@ export function LlmOverviewSection({
         .some((value) => String(value).toLowerCase().includes(needle));
     });
   }, [allFixtures, fixtureQuery, selectedDay]);
-  const roi = asNumber(ledger?.roi);
-  const drawdown = asNumber(ledger?.max_drawdown);
-  const drawdownLabel =
-    drawdown === null
-      ? "—"
-      : Math.abs(drawdown) <= 1
-        ? formatPercent(drawdown)
-        : formatMoney(drawdown, ledger?.currency ?? "HKD");
-  const currency = ledger?.currency?.trim() || "HKD";
 
   const fixtureMeta = `${fixtures.length} / ${allFixtures.length} listed`;
 
@@ -134,48 +216,20 @@ export function LlmOverviewSection({
         </EmptyState>
       ) : (
         <>
-          <div
-            className="kpi-strip llm-kpi-strip"
-            role="group"
-            aria-label="LLM lane key indicators"
-          >
-            <LlmKpi
-              label="Bankroll"
-              value={formatMoney(ledger?.bankroll, currency)}
-              hint={`initial ${formatMoney(ledger?.initial_bankroll, currency)} · ${currency}`}
-            />
-            <LlmKpi
-              label="Available"
-              value={formatMoney(ledger?.available, currency)}
-              hint={`reserved ${formatMoney(ledger?.reserved, currency)}`}
-            />
-            <LlmKpi
-              label="ROI"
-              value={formatSignedRatioPercent(roi)}
-              tone={
-                roi === null
-                  ? "muted"
-                  : roi > 0
-                    ? "positive"
-                    : roi < 0
-                      ? "negative"
-                      : "neutral"
-              }
-              hint={`${formatMoney(ledger?.total_stake, currency)} staked`}
-            />
-            <LlmKpi
-              label="Open bets"
-              value={formatNumber(ledger?.pending_bets)}
-              unit="bets"
-              hint={`${formatNumber(ledger?.settled_bets)} settled`}
-              tone="accent"
-            />
-            <LlmKpi
-              label="Predictions"
-              value={countOrDash(counts?.research_runs ?? counts?.predictions)}
-              hint={`${countOrDash(counts?.research_runs ?? counts?.predictions)} reports · max DD ${drawdownLabel}`}
-            />
-          </div>
+          <LedgerLaneStrip
+            badge="HAD · llm"
+            title={ledger?.label ?? "llm-assistant-v3"}
+            ledger={ledger}
+            predictionCount={counts?.research_runs ?? counts?.predictions}
+            ariaLabel="LLM HAD lane key indicators"
+          />
+          <LedgerLaneStrip
+            badge="HIL · llm-hil"
+            title={hilLedger?.label ?? "llm-assistant-hil-v1"}
+            ledger={hilLedger}
+            secondaryBadge
+            ariaLabel="LLM HIL lane key indicators"
+          />
 
           <div className="overview-grid overview-grid--single">
             <Panel

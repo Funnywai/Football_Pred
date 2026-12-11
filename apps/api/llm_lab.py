@@ -119,9 +119,9 @@ def _competition_codes(value: object) -> list[str]:
     return sorted({code.strip().upper() for code in raw.split(",") if code.strip()})
 
 
-def _llm_ledger(session: SessionDep) -> tuple[dict[str, Any] | None, int]:
+def _lane_ledger(session: SessionDep, lane: str) -> tuple[dict[str, Any] | None, int]:
     try:
-        experiment = active_experiment(session, "llm")
+        experiment = active_experiment(session, lane)
         if experiment is None:
             return None, 0
         summary = LedgerService(session, experiment_id=experiment.id).summary()
@@ -214,7 +214,8 @@ def llm_status(request: Request, session: SessionDep) -> dict[str, Any]:
     provider = getattr(settings, "llm_provider", "openai_compatible")
     model = getattr(settings, "llm_model", "deepseek-v4.1-flash")
     competition_codes = _competition_codes(getattr(settings, "llm_competitions", "EPL,LALIGA,BUNDESLIGA,SERIEA,LIGUE1,UCL"))
-    ledger, paper_bets = _llm_ledger(session)
+    ledger, paper_bets = _lane_ledger(session, "llm")
+    hil_ledger, hil_paper_bets = _lane_ledger(session, "llm-hil")
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "phase": _PHASE,
@@ -240,8 +241,10 @@ def llm_status(request: Request, session: SessionDep) -> dict[str, Any]:
             "predictions": _count(session, LlmEnsemblePrediction),
             "research_runs": _count(session, LlmResearchRun),
             "paper_bets": paper_bets,
+            "hil_paper_bets": hil_paper_bets,
         },
         "ledger": ledger,
+        "hil_ledger": hil_ledger,
         "next_fixtures": _next_fixtures(session, competition_codes),
         "agents": [asdict(agent) for agent in AGENTS],
         "weights": [
@@ -264,6 +267,11 @@ def llm_status(request: Request, session: SessionDep) -> dict[str, Any]:
                 "lane": "llm",
                 "label": "LLM Ensemble Lab",
                 "detail": "LLM agents, weighted aggregation, separate paper ledger.",
+            },
+            {
+                "lane": "llm-hil",
+                "label": "LLM HIL Lab",
+                "detail": "Separate Over/Under (HIL) paper ledger anchored to HKJC main half-goal lines.",
             },
         ],
     }
@@ -379,6 +387,7 @@ def llm_research_run(run_id: str, session: SessionDep) -> dict[str, Any]:
             "findings": finding.findings,
             "confidence": str(finding.confidence) if finding.confidence is not None else None,
             "direction": finding.direction,
+            "totals_direction": finding.totals_direction,
             "evidence_refs": finding.evidence_refs,
             "uncertainties": finding.uncertainties,
             "abstain": finding.abstain,
@@ -417,6 +426,8 @@ def _research_run_payload(
         "confidence": str(run.confidence) if run.confidence is not None else None,
         "abstain": run.abstain,
         "risk": run.risk,
+        "hil_decision": run.hil_decision,
+        "hil_risk": run.hil_risk,
         "error": run.error,
         "created_at": _iso(run.created_at),
         "home_team": home_team,
@@ -521,13 +532,24 @@ def llm_predictions(
 def llm_bets(
     session: SessionDep,
     limit: int = Query(default=100, ge=1, le=500),
+    lane: str = Query(default="llm"),
 ) -> list[dict[str, Any]]:
+    if lane == "all":
+        lanes: tuple[str, ...] = ("llm", "llm-hil")
+    elif lane in {"llm", "llm-hil"}:
+        lanes = (lane,)
+    else:
+        return []
+    exp_lanes: dict[uuid.UUID, str] = {}
     try:
-        experiment = active_experiment(session, "llm")
+        for exp_lane in lanes:
+            exp = active_experiment(session, exp_lane)
+            if exp is not None:
+                exp_lanes[exp.id] = exp_lane
     except SQLAlchemyError:
         session.rollback()
         return []
-    if experiment is None:
+    if not exp_lanes:
         return []
     home = aliased(Team)
     away = aliased(Team)
@@ -551,7 +573,7 @@ def llm_bets(
             .join(home, home.id == Match.home_team_id)
             .join(away, away.id == Match.away_team_id)
             .outerjoin(Settlement, Settlement.paper_bet_id == PaperBet.id)
-            .where(PaperBet.experiment_id == experiment.id)
+            .where(PaperBet.experiment_id.in_(list(exp_lanes)))
             .order_by(PaperBet.placed_at.desc(), PaperBet.id.desc())
             .limit(limit)
         ).all()
@@ -567,6 +589,7 @@ def llm_bets(
             {
                 "bet_id": str(bet.id),
                 "match_id": str(bet.match_id),
+                "lane": exp_lanes.get(bet.experiment_id) if bet.experiment_id else None,
                 "kickoff_at": _iso(row[1]),
                 "competition": row[2],
                 "home_team": row[3],
@@ -599,9 +622,15 @@ def llm_bets(
 
 
 @router.get("/equity")
-def llm_equity(request: Request, session: SessionDep) -> dict[str, Any]:
+def llm_equity(
+    request: Request,
+    session: SessionDep,
+    lane: str = Query(default="llm"),
+) -> dict[str, Any]:
+    if lane not in {"llm", "llm-hil"}:
+        return {"initial": None, "points": []}
     try:
-        experiment = active_experiment(session, "llm")
+        experiment = active_experiment(session, lane)
     except SQLAlchemyError:
         session.rollback()
         return {"initial": None, "points": []}

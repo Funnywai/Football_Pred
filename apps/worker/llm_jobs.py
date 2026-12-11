@@ -29,7 +29,7 @@ from packages.shared.config import get_settings
 from packages.shared.time import ensure_utc, utc_now
 
 _PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm"
-_ASSISTANT_PROMPT_DIR = _PROMPT_DIR / "research_v3"
+_ASSISTANT_PROMPT_DIR = _PROMPT_DIR / "research_v4"
 # Lock for the whole job timeout: the run row is committed before the agent
 # calls start, but this key prevents duplicate enqueues while a job is still
 # queued behind other matches.
@@ -46,24 +46,39 @@ logger = logging.getLogger(__name__)
 def _ensure_fresh_t30m_odds(session: Session, match: Match, settings) -> None:
     if (match.source_match_ids or {}).get("hkjc") is None:
         return
-    latest = session.scalar(
+    now = utc_now()
+    latest_had = session.scalar(
         select(func.max(OddsSnapshot.snapshot_at)).where(
             OddsSnapshot.match_id == match.id,
             OddsSnapshot.market == MarketType.HAD,
         )
     )
-    if (
-        latest is not None
-        and (utc_now() - ensure_utc(latest)).total_seconds() < _FRESH_ODDS_WINDOW_SECONDS
-    ):
+    had_stale = (
+        latest_had is None
+        or (now - ensure_utc(latest_had)).total_seconds() >= _FRESH_ODDS_WINDOW_SECONDS
+    )
+    hil_stale = False
+    if settings.hkjc_secondary_markets:
+        latest_hil = session.scalar(
+            select(func.max(OddsSnapshot.snapshot_at)).where(
+                OddsSnapshot.match_id == match.id,
+                OddsSnapshot.market == MarketType.HIL,
+            )
+        )
+        hil_stale = (
+            latest_hil is None
+            or (now - ensure_utc(latest_hil)).total_seconds() >= _FRESH_ODDS_WINDOW_SECONDS
+        )
+    if not had_stale and not hil_stale:
         return
     from apps.worker.jobs import ingest_secondary_markets, ingest_trigger_odds
 
     adapters = build_adapters(settings)
     try:
         with session.begin_nested():
-            ingest_trigger_odds(session, match, "T-30m", adapters)
-            if settings.hkjc_secondary_markets:
+            if had_stale:
+                ingest_trigger_odds(session, match, "T-30m", adapters)
+            if settings.hkjc_secondary_markets and (had_stale or hil_stale):
                 ingest_secondary_markets(session, match, "T-30m", adapters)
     except Exception:
         logger.exception("fresh T-30m odds refresh failed for match %s", match.id)

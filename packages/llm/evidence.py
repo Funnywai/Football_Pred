@@ -4,7 +4,7 @@ import hashlib
 import json
 import uuid
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -116,6 +116,22 @@ def _had_odds_for_snapshot(
     return odds_map, line_rows
 
 
+def is_single_half_goal_line(line: str | None) -> bool:
+    """Return True if line is a single half-goal line like '2.5' or '3.5' (no split '/')."""
+    if line is None:
+        return False
+    stripped = line.strip()
+    if not stripped or "/" in stripped:
+        return False
+    try:
+        parsed = Decimal(stripped)
+    except (InvalidOperation, ValueError):
+        return False
+    if not parsed.is_finite() or parsed <= Decimal(0):
+        return False
+    return (parsed * Decimal(2)) % Decimal(2) == Decimal(1)
+
+
 def _secondary_market_summary(
     session: Session,
     *,
@@ -157,17 +173,35 @@ def _secondary_market_summary(
     for condition_raw in order:
         pair = grouped[condition_raw]
         if expected_sides[0] in pair and expected_sides[1] in pair:
-            o1 = pair[expected_sides[0]].odds_decimal
-            o2 = pair[expected_sides[1]].odds_decimal
+            left = pair[expected_sides[0]]
+            right = pair[expected_sides[1]]
+            o1 = left.odds_decimal
+            o2 = right.odds_decimal
             devig = power_devig_two_way(o1, o2)
+            odds_age_seconds = int(
+                (cutoff - ensure_utc(snapshot.snapshot_at)).total_seconds()
+            )
             summary: dict[str, Any] = {
                 "line": condition_raw,
+                "snapshot_id": str(snapshot.id),
                 "snapshot_at": _iso(snapshot.snapshot_at),
+                "odds_age_seconds": odds_age_seconds,
+                "is_main": bool(left.is_main and right.is_main),
+                "line_status": {
+                    expected_sides[0].value: left.line_status,
+                    expected_sides[1].value: right.line_status,
+                },
+                "pool_status": {
+                    expected_sides[0].value: left.pool_status,
+                    expected_sides[1].value: right.pool_status,
+                },
                 "odds": {
                     expected_sides[0].value: _decimal(o1),
                     expected_sides[1].value: _decimal(o2),
                 },
             }
+            if market is MarketType.HIL:
+                summary["is_single_half_line"] = is_single_half_goal_line(condition_raw)
             if devig is not None:
                 summary["power_devig_implied"] = {
                     expected_sides[0].value: str(devig[0].quantize(Decimal("0.0001"))),
@@ -513,6 +547,14 @@ def build_evidence_packet(
                 if snapshot is not None
                 else None
             ),
+            "hil_odds_available": bool(
+                hil_summary
+                and hil_summary.get("is_main")
+                and hil_summary.get("is_single_half_line")
+            ),
+            "hil_odds_age_seconds": (
+                hil_summary.get("odds_age_seconds") if hil_summary else None
+            ),
             "lineup_confirmed": any(
                 lineup.lineup_type.value == "standard" for lineup in lineups
             ),
@@ -536,6 +578,13 @@ def build_evidence_packet(
                 "source": "hkjc",
                 "ref": f"odds:{snapshot.id}" if snapshot is not None else None,
                 "as_of": _iso(snapshot.snapshot_at) if snapshot is not None else None,
+            },
+            "hil_odds": {
+                "status": "present" if hil_summary else "missing",
+                "source": "hkjc",
+                "ref": f"odds:{hil_summary['snapshot_id']}" if hil_summary else None,
+                "as_of": hil_summary.get("snapshot_at") if hil_summary else None,
+                "line": hil_summary.get("line") if hil_summary else None,
             },
             "recent_matches": {
                 "status": "present" if recent_home and recent_away else "partial",
@@ -577,17 +626,31 @@ def build_evidence_packet(
                 "count": len(evidence.get("xg", [])),
             },
         },
-        "source_refs": [
-            f"match:{match.id}",
-            *([f"odds:{snapshot.id}"] if snapshot is not None else []),
-            *{f"match:{item['match_id']}" for item in recent_home},
-            *{f"match:{item['match_id']}" for item in recent_away},
-            *{f"match:{item['match_id']}" for item in recent_home_all},
-            *{f"match:{item['match_id']}" for item in recent_away_all},
-            *[f"lineup:{lineup.id}" for lineup in lineups],
-            *[f"availability:{item.id}" for item in availability],
-            *[f"evidence:{record.id}" for record in evidence_records],
-        ],
+        "source_refs": list(
+            dict.fromkeys(
+                [
+                    f"match:{match.id}",
+                    *([f"odds:{snapshot.id}"] if snapshot is not None else []),
+                    *(
+                        [f"odds:{hdc_summary['snapshot_id']}"]
+                        if hdc_summary and hdc_summary.get("snapshot_id")
+                        else []
+                    ),
+                    *(
+                        [f"odds:{hil_summary['snapshot_id']}"]
+                        if hil_summary and hil_summary.get("snapshot_id")
+                        else []
+                    ),
+                    *{f"match:{item['match_id']}" for item in recent_home},
+                    *{f"match:{item['match_id']}" for item in recent_away},
+                    *{f"match:{item['match_id']}" for item in recent_home_all},
+                    *{f"match:{item['match_id']}" for item in recent_away_all},
+                    *[f"lineup:{lineup.id}" for lineup in lineups],
+                    *[f"availability:{item.id}" for item in availability],
+                    *[f"evidence:{record.id}" for record in evidence_records],
+                ]
+            )
+        ),
     }
     encoded = json.dumps(packet, sort_keys=True, separators=(",", ":"), default=str)
     return packet, hashlib.sha256(encoded.encode("utf-8")).hexdigest()

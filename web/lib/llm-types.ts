@@ -31,6 +31,7 @@ export interface LlmCounts {
   predictions?: number | null;
   research_runs?: number | null;
   paper_bets?: number | null;
+  hil_paper_bets?: number | null;
 }
 
 export interface LlmAgent {
@@ -114,6 +115,7 @@ export interface LlmStatus {
   safety?: LlmSafety | null;
   counts?: LlmCounts | null;
   ledger?: LlmLedger | null;
+  hil_ledger?: LlmLedger | null;
   next_fixtures?: LlmFixture[] | null;
   agents?: LlmAgent[] | null;
   weights?: LlmWeight[] | null;
@@ -126,6 +128,7 @@ export interface LlmResearchFinding {
   findings?: string[] | null;
   confidence?: Numeric;
   direction?: string | null;
+  totals_direction?: string | null;
   evidence_refs?: string[] | null;
   uncertainties?: string[] | null;
   abstain?: boolean | null;
@@ -140,6 +143,28 @@ export interface LlmResearchRisk {
   odds?: Numeric;
   paper_bet_id?: string | null;
   bankroll?: Numeric;
+}
+
+export interface LlmHilProbabilities {
+  H?: Numeric;
+  L?: Numeric;
+}
+
+export interface LlmHilDecision {
+  line?: string | null;
+  probabilities?: LlmHilProbabilities | null;
+  recommended_side?: string | null;
+  recommended_stake_pct?: Numeric;
+  confidence?: Numeric;
+  reasoning?: string | null;
+  abstain?: boolean | null;
+  abstain_reason?: string | null;
+}
+
+export interface LlmHilRisk extends LlmResearchRisk {
+  line?: string | null;
+  expected_value?: Numeric;
+  kelly_fraction?: Numeric;
 }
 
 export interface LlmResearchReport {
@@ -172,6 +197,8 @@ export interface LlmResearchRun {
   confidence?: Numeric;
   abstain?: boolean | null;
   risk?: LlmResearchRisk | null;
+  hil_decision?: LlmHilDecision | null;
+  hil_risk?: LlmHilRisk | null;
   error?: string | null;
   findings?: LlmResearchFinding[] | null;
   created_at?: string | null;
