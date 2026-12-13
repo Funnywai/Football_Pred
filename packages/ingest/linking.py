@@ -13,6 +13,8 @@ from sqlalchemy.orm import Session
 
 from packages.adapters.fotmob import FotMobFixture
 from packages.adapters.hkjc import HkjcScheduledMatch
+from packages.adapters.pl_pulselive import PlPulseliveFixture
+from packages.adapters.uefa import UefaFixture
 from packages.db.models import Match, Team
 from packages.domain.errors import UnresolvedTeamError
 from packages.ingest.aliases import canonical_team_slug, resolve_team_id
@@ -295,4 +297,50 @@ def link_fotmob_matches(
         candidates,
         competition_code=competition_code,
         source_key="fotmob",
+    )
+
+
+def link_pulselive_matches(
+    session: Session,
+    fixtures: Iterable[PlPulseliveFixture],
+    *,
+    competition_code: str = "EPL",
+) -> int:
+    candidates = [
+        _ProviderFixture(
+            source_id=str(fixture.fixture_id),
+            kickoff_at=fixture.kickoff_at,
+            home_name=fixture.home_name,
+            away_name=fixture.away_name,
+        )
+        for fixture in fixtures
+    ]
+    return _link_provider_fixtures(
+        session,
+        candidates,
+        competition_code=competition_code,
+        source_key="pulselive",
+    )
+
+
+def link_uefa_matches(
+    session: Session,
+    fixtures: Iterable[UefaFixture],
+    *,
+    competition_code: str = "UCL",
+) -> int:
+    candidates = [
+        _ProviderFixture(
+            source_id=str(fixture.fixture_id),
+            kickoff_at=fixture.kickoff_at,
+            home_name=fixture.home_name,
+            away_name=fixture.away_name,
+        )
+        for fixture in fixtures
+    ]
+    return _link_provider_fixtures(
+        session,
+        candidates,
+        competition_code=competition_code,
+        source_key="uefa",
     )

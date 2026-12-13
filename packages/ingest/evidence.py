@@ -181,6 +181,16 @@ def _domestic_leagues_for_teams(
     return leagues
 
 
+def _is_understat_maintenance(raw_text: str) -> bool:
+    lowered = raw_text.lower()
+    return "we will come back soon" in lowered
+
+
+def _is_fotmob_turnstile(exc: Exception) -> bool:
+    message = str(exc)
+    return "returned 403" in message or "TURNSTILE_REQUIRED" in message
+
+
 def _fotmob_xg_fallback(
     *,
     match_id: uuid.UUID,
@@ -217,6 +227,9 @@ def _fotmob_xg_fallback(
         )
         return "present:fotmob"
     except (AdapterError, ValueError) as exc:
+        if _is_fotmob_turnstile(exc):
+            logger.info("fotmob xG fallback blocked by 403/Turnstile for %s", match_id)
+            return "missing:fotmob_turnstile_blocked"
         logger.warning("fotmob xG fallback failed for %s: %s", match_id, exc)
         return f"error:fotmob:{exc}"
     finally:
@@ -357,6 +370,7 @@ def collect_match_evidence(
     )
     if adapters.understat is not None and target_xg_leagues:
         last_error: Exception | None = None
+        understat_maintenance = False
         relevant_all: list[dict[str, Any]] = []
         seen_teams: set[str] = set()
         xg_source_url: str | None = None
@@ -367,6 +381,10 @@ def collect_match_evidence(
                     fetched = adapters.understat.fetch_league(
                         league_code, season_year
                     )
+                    if _is_understat_maintenance(fetched.raw_text):
+                        understat_maintenance = True
+                        league_error = None
+                        break
                     rows = adapters.understat.parse_team_seasons(fetched.raw_text)
                     xg_source_url = xg_source_url or fetched.source_url
                     for row in rows:
@@ -409,8 +427,10 @@ def collect_match_evidence(
             status["xg"] = "present"
             last_error = None
         else:
-            status["xg"] = "missing"
-        if last_error is not None:
+            status["xg"] = (
+                "missing:understat_maintenance" if understat_maintenance else "missing"
+            )
+        if last_error is not None or status.get("xg") != "present":
             fallback = _fotmob_xg_fallback(
                 match_id=match_id,
                 competition_code=competition_code,
@@ -421,19 +441,15 @@ def collect_match_evidence(
             )
             if fallback.startswith("present"):
                 status["xg"] = fallback
-            else:
+            elif fallback == "missing:fotmob_turnstile_blocked":
+                prefix = (
+                    "understat_maintenance"
+                    if understat_maintenance
+                    else f"understat:{last_error or 'missing'}"
+                )
+                status["xg"] = f"missing:{prefix},fotmob_turnstile"
+            elif last_error is not None:
                 status["xg"] = f"error:{last_error} (fotmob:{fallback})"
-        elif status.get("xg") != "present":
-            fallback = _fotmob_xg_fallback(
-                match_id=match_id,
-                competition_code=competition_code,
-                season_year=season_year,
-                terms=terms,
-                now=current,
-                pending=pending,
-            )
-            if fallback.startswith("present"):
-                status["xg"] = fallback
     else:
         status["xg"] = "missing"
 

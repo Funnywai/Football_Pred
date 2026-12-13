@@ -12,9 +12,12 @@ from packages.adapters.base import FetchResult
 from packages.adapters.football_data_co_uk import FootballDataCoUkAdapter
 from packages.adapters.football_data_org import FootballDataOrgAdapter
 from packages.adapters.fotmob import FotMobAdapter
+from packages.adapters.fpl import FplAdapter
 from packages.adapters.hkjc import HkjcAdapter
 from packages.adapters.open_meteo import OpenMeteoAdapter
+from packages.adapters.pl_pulselive import PlPulseliveAdapter
 from packages.adapters.rss_news import RssNewsAdapter
+from packages.adapters.uefa import UefaAdapter
 from packages.adapters.understat import UnderstatAdapter
 from packages.db.models import MarketLine, Match, OddsSnapshot
 from packages.domain.enums import MarketType, SnapshotKind
@@ -109,6 +112,9 @@ class AdapterBundle:
     football_data: FootballDataFetcher | None = None
     understat: UnderstatAdapter | None = None
     fotmob: FotMobLineupFetcher | None = None
+    pl_pulselive: PlPulseliveAdapter | None = None
+    fpl: FplAdapter | None = None
+    uefa: UefaAdapter | None = None
     hkjc: HkjcMarketFetcher | None = None
     news: RssNewsAdapter | None = None
     weather: OpenMeteoAdapter | None = None
@@ -122,6 +128,9 @@ def build_adapters(settings: Settings) -> AdapterBundle:
         ),
         understat=UnderstatAdapter(),
         fotmob=FotMobAdapter(),
+        pl_pulselive=PlPulseliveAdapter(),
+        fpl=FplAdapter(),
+        uefa=UefaAdapter(),
         hkjc=HkjcAdapter(
             queries_dir=settings.hkjc_queries_dir,
             query_version=settings.hkjc_query_version,

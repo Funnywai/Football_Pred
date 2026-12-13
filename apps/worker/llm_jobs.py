@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from packages.db.models import (
     Availability,
     Competition,
+    Lineup,
     LlmResearchRun,
     Match,
     OddsSnapshot,
@@ -85,16 +86,30 @@ def _ensure_fresh_t30m_odds(session: Session, match: Match, settings) -> None:
 
 
 def _ensure_match_availability(session: Session, match: Match, settings) -> None:
-    if (match.source_match_ids or {}).get("fotmob") is None:
-        return
-    latest = session.scalar(
+    ids = match.source_match_ids or {}
+    has_lineup_link = any(ids.get(key) is not None for key in ("pulselive", "uefa", "fotmob"))
+    if not has_lineup_link:
+        comp = session.get(Competition, match.competition_id)
+        if comp is None or comp.code not in {"EPL", "UCL"}:
+            return
+    now = utc_now()
+    latest_avail = session.scalar(
         select(func.max(Availability.fetched_at)).where(
             Availability.match_id == match.id
         )
     )
-    if latest is not None and (
-        utc_now() - ensure_utc(latest)
-    ).total_seconds() < 600:
+    latest_lineup = session.scalar(
+        select(func.max(Lineup.fetched_at)).where(Lineup.match_id == match.id)
+    )
+    latest_ts = max(
+        (ts for ts in (latest_avail, latest_lineup) if ts is not None),
+        default=None,
+    )
+    if (
+        latest_ts is not None
+        and (now - ensure_utc(latest_ts)).total_seconds() < 600
+        and (not has_lineup_link or latest_lineup is not None)
+    ):
         return
     from apps.worker.jobs import check_lineup
 

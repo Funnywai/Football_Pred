@@ -18,7 +18,10 @@ from packages.adapters.base import (
     MinIntervalRateLimiter,
 )
 from packages.adapters.fotmob import FotMobAdapter
+from packages.adapters.fpl import FplAdapter, FplPlayerStatus
 from packages.adapters.hkjc import HkjcAdapter, HkjcMatchResult
+from packages.adapters.pl_pulselive import PlPulseliveAdapter
+from packages.adapters.uefa import UefaAdapter
 from packages.db.models import (
     Availability,
     Competition,
@@ -30,6 +33,7 @@ from packages.db.models import (
     OddsSnapshot,
     PaperBet,
     Player,
+    Team,
 )
 from packages.db.session import build_engine, build_session_factory, session_scope
 from packages.decision.coverage import (
@@ -38,6 +42,7 @@ from packages.decision.coverage import (
 from packages.decision.service import decide_match
 from packages.domain.enums import (
     AvailabilityBasis,
+    AvailabilityStatus,
     BetStatus,
     CoverageFlag,
     FetchRunStatus,
@@ -47,11 +52,17 @@ from packages.domain.enums import (
     SnapshotKind,
     SourceStatus,
 )
+from packages.domain.errors import UnresolvedTeamError
 from packages.feedback.service import (
     build_calibration_report,
     ensure_g1_versions,
 )
-from packages.ingest.linking import link_fotmob_matches
+from packages.ingest.aliases import resolve_team_id
+from packages.ingest.linking import (
+    link_fotmob_matches,
+    link_pulselive_matches,
+    link_uefa_matches,
+)
 from packages.ingest.normalize import get_competition, seed_competitions
 from packages.ingest.pipeline import (
     AdapterBundle,
@@ -361,6 +372,11 @@ def _link_fotmob_league(
     )
 
 
+def _is_fotmob_blocked_error(exc: Exception) -> bool:
+    message = str(exc)
+    return "returned 403" in message or "TURNSTILE_REQUIRED" in message
+
+
 def run_fotmob_link(now: datetime | None = None) -> dict[str, object]:
     """Link upcoming fixtures to FotMob ids so lineup checks can run."""
     current = ensure_utc(now or utc_now())
@@ -417,8 +433,127 @@ def run_fotmob_link(now: datetime | None = None) -> dict[str, object]:
                         competition_code,
                         exc,
                     )
+                    if _is_fotmob_blocked_error(exc):
+                        break
         finally:
             adapter.close()
+        return {"linked": linked, "errors": errors, "missing": missing}
+
+
+def _build_pulselive_link_adapter() -> PlPulseliveAdapter:
+    return PlPulseliveAdapter()
+
+
+def _build_uefa_link_adapter() -> UefaAdapter:
+    return UefaAdapter()
+
+
+def _link_pulselive_epl(
+    session: Session,
+    adapter: PlPulseliveAdapter,
+    season_year: int,
+) -> int:
+    seasons_res = adapter.fetch_compseasons()
+    comp_season_id = PlPulseliveAdapter.resolve_compseason_id(
+        seasons_res.payload, season_year
+    )
+    if comp_season_id is None:
+        return 0
+    fixtures_res = adapter.fetch_fixtures(comp_season_id, statuses="U,L,C")
+    fixtures = PlPulseliveAdapter.parse_fixtures(fixtures_res.payload)
+    return link_pulselive_matches(session, fixtures, competition_code="EPL")
+
+
+def _link_uefa_ucl(
+    session: Session,
+    adapter: UefaAdapter,
+    season_year: int,
+) -> int:
+    fixtures = []
+    for match_status in ("UPCOMING", "LIVE"):
+        fetched = adapter.fetch_matches(season_year, status=match_status)
+        fixtures.extend(UefaAdapter.parse_matches(fetched.payload))
+    return link_uefa_matches(session, fixtures, competition_code="UCL")
+
+
+def run_official_lineup_link(now: datetime | None = None) -> dict[str, object]:
+    """Link upcoming EPL (PL Pulselive) and UCL (UEFA) fixtures cleanly."""
+    current = ensure_utc(now or utc_now())
+    settings = get_settings()
+    engine = build_engine(settings.database_url)
+    factory = build_session_factory(engine)
+    with session_scope(factory) as session:
+        seed_competitions(session)
+        year = season_start_year(current)
+        horizon = current + _FOTMOB_LINK_HORIZON
+        targets = (("EPL", "pulselive"), ("UCL", "uefa"))
+        missing: dict[str, int] = {}
+        for competition_code, source_key in targets:
+            competition = get_competition(session, competition_code)
+            rows = session.scalars(
+                select(Match).where(
+                    Match.competition_id == competition.id,
+                    Match.status == MatchStatus.SCHEDULED,
+                    Match.kickoff_at >= current,
+                    Match.kickoff_at <= horizon,
+                )
+            ).all()
+            unlinked = [
+                match
+                for match in rows
+                if source_key not in (match.source_match_ids or {})
+            ]
+            if unlinked:
+                missing[competition_code] = len(unlinked)
+        if not missing:
+            return {"linked": {}, "errors": {}, "missing": {}}
+
+        linked: dict[str, int] = {}
+        errors: dict[str, str] = {}
+        if "EPL" in missing:
+            pl_adapter = _build_pulselive_link_adapter()
+            try:
+                linked["EPL"] = _run_source_fetch(
+                    session,
+                    source_name="pl-pulselive",
+                    params={
+                        "operation": "league_fixtures",
+                        "competition_code": "EPL",
+                        "season_start_year": year,
+                    },
+                    operation=lambda _run_id: _link_pulselive_epl(
+                        session, pl_adapter, year
+                    ),
+                    field_scope="EPL pulselive fixtures",
+                    test_evidence_ref="tests/adapters/test_pl_fpl.py",
+                )
+            except AdapterError as exc:
+                errors["EPL"] = str(exc)
+                logger.warning("pulselive fixture link failed for EPL: %s", exc)
+            finally:
+                pl_adapter.close()
+        if "UCL" in missing:
+            uefa_adapter = _build_uefa_link_adapter()
+            try:
+                linked["UCL"] = _run_source_fetch(
+                    session,
+                    source_name="uefa",
+                    params={
+                        "operation": "matches",
+                        "competition_code": "UCL",
+                        "season_start_year": year,
+                    },
+                    operation=lambda _run_id: _link_uefa_ucl(
+                        session, uefa_adapter, year
+                    ),
+                    field_scope="UCL uefa fixtures",
+                    test_evidence_ref="tests/adapters/test_uefa.py",
+                )
+            except AdapterError as exc:
+                errors["UCL"] = str(exc)
+                logger.warning("uefa fixture link failed for UCL: %s", exc)
+            finally:
+                uefa_adapter.close()
         return {"linked": linked, "errors": errors, "missing": missing}
 
 
@@ -568,6 +703,7 @@ def _persist_lineups(
     match: Match,
     lineups: list,
     *,
+    source: str = "fotmob",
     source_url: str,
     now: datetime,
 ) -> None:
@@ -582,7 +718,7 @@ def _persist_lineups(
                 Lineup.match_id == match.id,
                 Lineup.team_id == team_id,
                 Lineup.lineup_type == lineup.lineup_type,
-                Lineup.source == "fotmob",
+                Lineup.source == source,
             )
         )
         if row is None:
@@ -590,7 +726,7 @@ def _persist_lineups(
                 match_id=match.id,
                 team_id=team_id,
                 lineup_type=lineup.lineup_type,
-                source="fotmob",
+                source=source,
                 starters=[],
                 subs=[],
                 inferred=lineup.inferred,
@@ -706,6 +842,105 @@ def _persist_unavailable(
     session.flush()
 
 
+def _player_id_for_fpl(
+    session: Session,
+    team_id: uuid.UUID,
+    *,
+    fpl_id: int,
+    name: str,
+) -> uuid.UUID:
+    player = session.scalar(select(Player).where(Player.fpl_id == fpl_id))
+    if player is not None:
+        if player.team_id is None:
+            player.team_id = team_id
+        return player.id
+    player = session.scalar(
+        select(Player).where(Player.team_id == team_id, Player.name == name)
+    )
+    if player is None:
+        player = Player(name=name, team_id=team_id, fpl_id=fpl_id)
+        session.add(player)
+        session.flush()
+    else:
+        player.fpl_id = fpl_id
+        session.flush()
+    return player.id
+
+
+def _format_fpl_reason(item: FplPlayerStatus) -> str | None:
+    parts: list[str] = []
+    if item.news:
+        parts.append(item.news.strip())
+    if item.chance_of_playing is not None:
+        parts.append(f"chance: {item.chance_of_playing}%")
+    if not parts:
+        return f"FPL status: {item.status.value}"
+    return " | ".join(parts)[:250]
+
+
+def _ingest_fpl_availability(
+    session: Session,
+    match: Match,
+    adapter: FplAdapter,
+    *,
+    now: datetime,
+) -> int:
+    fetched = adapter.fetch_bootstrap()
+    rows = FplAdapter.parse_availability(fetched.payload)
+    resolved_teams: dict[str, uuid.UUID | None] = {}
+    match_team_ids = {match.home_team_id, match.away_team_id}
+    persisted = 0
+    for item in rows:
+        if item.status is AvailabilityStatus.AVAILABLE:
+            continue
+        if item.team_name not in resolved_teams:
+            try:
+                resolved_teams[item.team_name] = resolve_team_id(
+                    session, item.team_name
+                )
+            except UnresolvedTeamError:
+                resolved_teams[item.team_name] = None
+        team_id = resolved_teams[item.team_name]
+        if team_id not in match_team_ids:
+            continue
+        player_id = _player_id_for_fpl(
+            session,
+            team_id,
+            fpl_id=item.fpl_id,
+            name=item.web_name,
+        )
+        row = session.scalar(
+            select(Availability).where(
+                Availability.match_id == match.id,
+                Availability.team_id == team_id,
+                Availability.player_id == player_id,
+                Availability.source == "fpl",
+            )
+        )
+        if row is None:
+            row = Availability(
+                match_id=match.id,
+                team_id=team_id,
+                player_id=player_id,
+                status=item.status,
+                source="fpl",
+                fetched_at=now,
+            )
+            session.add(row)
+        row.status = item.status
+        row.reason = _format_fpl_reason(item)
+        row.expected_return = None
+        row.source_url = fetched.source_url
+        row.fetched_at = now
+        row.available_at = now
+        row.availability_basis = AvailabilityBasis.PROVIDER_POINT_IN_TIME
+        row.evidence_grade = AvailabilityBasis.PROVIDER_POINT_IN_TIME
+        persisted += 1
+    if persisted:
+        session.flush()
+    return persisted
+
+
 def check_lineup(
     session: Session,
     match: Match,
@@ -714,41 +949,142 @@ def check_lineup(
 ) -> str:
     """Apply the T-75m lineup gate or the T-30m recheck to one match.
 
-    HAD is not lineup-dependent in G1, so the result is recorded as a coverage
-    flag instead of vetoing the paper bet.
+    Official sources (PL Pulselive for EPL, UEFA for UCL, FPL for English
+    squads) are queried first; FotMob acts as fallback when linked and not
+    blocked by Turnstile.
     """
     action = trigger_action(trigger)
     if action not in _LINEUP_ACTIONS:
         raise ValueError(f"{trigger} is not a lineup trigger")
-    source_id = (match.source_match_ids or {}).get("fotmob")
-    if source_id is None:
+    now = utc_now()
+    ids = match.source_match_ids or {}
+    competition = session.get(Competition, match.competition_id)
+    comp_code = competition.code if competition is not None else None
+
+    confirmed_sides: set[str] = set()
+    had_lineup_link = False
+    had_lineup_adapter = False
+    had_successful_lineup_fetch = False
+    last_error: AdapterError | None = None
+
+    pulselive_id = ids.get("pulselive")
+    if pulselive_id is not None:
+        had_lineup_link = True
+        if adapters.pl_pulselive is not None:
+            had_lineup_adapter = True
+            try:
+                fetched = adapters.pl_pulselive.fetch_lineups(int(pulselive_id))
+                pl_lineups = PlPulseliveAdapter.parse_lineups(fetched.payload)
+                _persist_lineups(
+                    session,
+                    match,
+                    pl_lineups,
+                    source=PlPulseliveAdapter.name,
+                    source_url=fetched.source_url,
+                    now=now,
+                )
+                confirmed_sides.update(item.team_side for item in pl_lineups)
+                had_successful_lineup_fetch = True
+            except AdapterError as exc:
+                last_error = exc
+                logger.warning(
+                    "pulselive lineup check failed for %s: %s", match.id, exc
+                )
+
+    uefa_id = ids.get("uefa")
+    if uefa_id is not None and not {"home", "away"}.issubset(confirmed_sides):
+        had_lineup_link = True
+        if adapters.uefa is not None:
+            had_lineup_adapter = True
+            try:
+                fetched = adapters.uefa.fetch_lineups(str(uefa_id))
+                uefa_lineups = UefaAdapter.parse_lineups(fetched.payload)
+                _persist_lineups(
+                    session,
+                    match,
+                    uefa_lineups,
+                    source=UefaAdapter.name,
+                    source_url=fetched.source_url,
+                    now=now,
+                )
+                confirmed_sides.update(item.team_side for item in uefa_lineups)
+                had_successful_lineup_fetch = True
+            except AdapterError as exc:
+                last_error = exc
+                logger.warning("uefa lineup check failed for %s: %s", match.id, exc)
+
+    if (
+        adapters.fpl is not None
+        and comp_code in {"EPL", "UCL"}
+        and now < ensure_utc(match.kickoff_at)
+        and session.get(Team, match.home_team_id) is not None
+        and session.get(Team, match.away_team_id) is not None
+    ):
+        try:
+            _ingest_fpl_availability(session, match, adapters.fpl, now=now)
+        except AdapterError as exc:
+            logger.warning("fpl availability check failed for %s: %s", match.id, exc)
+
+    fotmob_id = ids.get("fotmob")
+    fotmob_blocked = False
+    if fotmob_id is not None and not {"home", "away"}.issubset(confirmed_sides):
+        had_lineup_link = True
+        if adapters.fotmob is not None:
+            had_lineup_adapter = True
+            try:
+                fetched = adapters.fotmob.fetch_match_details(int(fotmob_id))
+                try:
+                    lineups = FotMobAdapter.parse_lineups(
+                        fetched.payload, LineupType.STANDARD
+                    )
+                except AdapterSchemaError:
+                    lineups = []
+                try:
+                    unavailable = FotMobAdapter.parse_unavailable(fetched.payload)
+                except AdapterSchemaError:
+                    unavailable = []
+                _persist_lineups(
+                    session,
+                    match,
+                    lineups,
+                    source="fotmob",
+                    source_url=fetched.source_url,
+                    now=now,
+                )
+                _persist_unavailable(
+                    session,
+                    match,
+                    unavailable,
+                    source_url=fetched.source_url,
+                    now=now,
+                )
+                confirmed_sides.update(item.team_side for item in lineups)
+                had_successful_lineup_fetch = True
+            except AdapterError as exc:
+                if _is_fotmob_blocked_error(exc):
+                    fotmob_blocked = True
+                    logger.warning(
+                        "fotmob lineup check blocked by 403/Turnstile for %s; skipping",
+                        match.id,
+                    )
+                else:
+                    last_error = exc
+
+    if not had_lineup_link:
         _set_flag(match, CoverageFlag.LINEUP_LINK_MISSING, present=True)
         _set_lineup_flag(match, confirmed=False)
         return "link_missing"
     _set_flag(match, CoverageFlag.LINEUP_LINK_MISSING, present=False)
-    if adapters.fotmob is None:
-        _set_lineup_flag(match, confirmed=False)
-        return "unavailable"
-    fetched = adapters.fotmob.fetch_match_details(int(source_id))
-    try:
-        lineups = FotMobAdapter.parse_lineups(fetched.payload, LineupType.STANDARD)
-    except AdapterSchemaError:
-        lineups = []
-    try:
-        unavailable = FotMobAdapter.parse_unavailable(fetched.payload)
-    except AdapterSchemaError:
-        unavailable = []
-    now = utc_now()
-    _persist_lineups(
-        session, match, lineups, source_url=fetched.source_url, now=now
-    )
-    _persist_unavailable(
-        session, match, unavailable, source_url=fetched.source_url, now=now
-    )
-    sides = {lineup.team_side for lineup in lineups}
-    confirmed = {"home", "away"}.issubset(sides)
+
+    confirmed = {"home", "away"}.issubset(confirmed_sides)
     _set_lineup_flag(match, confirmed=confirmed)
-    return "confirmed" if confirmed else "unconfirmed"
+    if confirmed:
+        return "confirmed"
+    if last_error is not None and not had_successful_lineup_fetch:
+        raise last_error
+    if not had_lineup_adapter or (fotmob_blocked and not had_successful_lineup_fetch):
+        return "unavailable"
+    return "unconfirmed"
 
 
 def run_lineup_check(match_id: str, trigger: str) -> dict[str, str]:
@@ -1186,6 +1522,7 @@ __all__ = [
     "run_hkjc_link",
     "run_lineup_check",
     "run_match_trigger",
+    "run_official_lineup_link",
     "run_recent_result_refresh",
     "run_settlement_scan",
     "season_start_year",

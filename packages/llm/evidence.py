@@ -596,12 +596,20 @@ def build_evidence_packet(
             },
             "lineups": {
                 "status": "present" if lineups else "missing",
-                "source": "fotmob",
+                "source": (
+                    ",".join(sorted({row.source for row in lineups}))
+                    if lineups
+                    else "pulselive/uefa/fotmob"
+                ),
                 "count": len(lineups),
             },
             "availability": {
                 "status": "present" if availability else "missing",
-                "source": "fotmob",
+                "source": (
+                    ",".join(sorted({item.source for item in availability}))
+                    if availability
+                    else "fpl/fotmob"
+                ),
                 "count": len(availability),
             },
             "weather": {

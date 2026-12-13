@@ -1727,3 +1727,146 @@ def test_scheduler_includes_an_hkjc_link_job():
     job = scheduler.get_job("hkjc-link")
     assert job is not None
     assert job.trigger.interval == timedelta(hours=6)
+
+
+def test_scheduler_includes_official_lineup_link_job():
+    scheduler = build_scheduler(queue=_NoopQueue())
+    job = scheduler.get_job("official-lineup-link")
+    assert job is not None
+    assert job.trigger.interval == timedelta(hours=6)
+
+
+def test_check_lineup_uses_pulselive_and_fpl_and_skips_turnstile_fotmob(session):
+    from datetime import timedelta
+
+    seed_competitions(session)
+    competition = session.query(Competition).filter(Competition.code == "EPL").one()
+    home = Team(
+        slug="arsenal",
+        name="Arsenal FC",
+        short_name="ARS",
+        country="England",
+    )
+    away = Team(
+        slug="chelsea",
+        name="Chelsea FC",
+        short_name="CHE",
+        country="England",
+    )
+    session.add_all([home, away])
+    session.flush()
+    match = Match(
+        competition_id=competition.id,
+        season="2026/27",
+        kickoff_at=datetime.now(UTC) + timedelta(minutes=30),
+        home_team_id=home.id,
+        away_team_id=away.id,
+        status=MatchStatus.SCHEDULED,
+        source_match_ids={"pulselive": "129065", "fotmob": "123"},
+        coverage_flags=["lineup_unconfirmed"],
+    )
+    session.add(match)
+    session.flush()
+
+    class _FakePulselive:
+        def fetch_lineups(self, fixture_id):
+            return _fetch_result(
+                "pl-pulselive",
+                {
+                    "teams": [
+                        {"team": {"id": 1, "name": "Arsenal"}},
+                        {"team": {"id": 4, "name": "Chelsea"}},
+                    ],
+                    "teamLists": [
+                        {
+                            "teamId": 1,
+                            "formation": {"label": "4-3-3"},
+                            "lineup": [
+                                {"id": 10, "matchPosition": "G", "name": {"display": "Raya"}}
+                            ],
+                            "substitutes": [],
+                        },
+                        {
+                            "teamId": 4,
+                            "formation": {"label": "4-2-3-1"},
+                            "lineup": [
+                                {"id": 20, "matchPosition": "F", "name": {"display": "Palmer"}}
+                            ],
+                            "substitutes": [],
+                        },
+                    ],
+                },
+            )
+
+    class _FakeFpl:
+        def fetch_bootstrap(self):
+            return _fetch_result(
+                "fpl",
+                {
+                    "teams": [{"id": 1, "name": "Arsenal"}, {"id": 6, "name": "Chelsea"}],
+                    "elements": [
+                        {
+                            "id": 101,
+                            "web_name": "Saka",
+                            "team": 1,
+                            "status": "d",
+                            "news": "Hamstring knock",
+                            "chance_of_playing_next_round": 50,
+                        },
+                        {
+                            "id": 102,
+                            "web_name": "Saliba",
+                            "team": 1,
+                            "status": "a",
+                            "news": "",
+                            "chance_of_playing_next_round": None,
+                        },
+                    ],
+                },
+            )
+
+    class _TurnstileFotMob:
+        def fetch_match_details(self, match_id):
+            raise AdapterHTTPError(
+                "GET https://www.fotmob.com/api/data/matchDetails returned 403"
+            )
+
+    status = check_lineup(
+        session,
+        match,
+        "T-75m",
+        AdapterBundle(
+            pl_pulselive=_FakePulselive(),
+            fpl=_FakeFpl(),
+            fotmob=_TurnstileFotMob(),
+        ),
+    )
+    assert status == "confirmed"
+    assert "lineup_unconfirmed" not in match.coverage_flags
+    lineups = session.query(Lineup).all()
+    assert len(lineups) == 2
+    assert {row.source for row in lineups} == {"pl-pulselive"}
+    avails = session.query(Availability).all()
+    assert len(avails) == 1
+    assert avails[0].source == "fpl"
+    assert avails[0].status.value == "doubtful"
+    assert "Hamstring knock" in (avails[0].reason or "")
+
+
+def test_check_lineup_handles_fotmob_403_without_crashing(session):
+    match = _match(session, source_match_ids={"fotmob": "123"})
+
+    class _TurnstileFotMob:
+        def fetch_match_details(self, match_id):
+            raise AdapterHTTPError(
+                "GET https://www.fotmob.com/api/data/matchDetails returned 403"
+            )
+
+    status = check_lineup(
+        session,
+        match,
+        "T-75m",
+        AdapterBundle(fotmob=_TurnstileFotMob()),
+    )
+    assert status == "unavailable"
+    assert "lineup_unconfirmed" in match.coverage_flags

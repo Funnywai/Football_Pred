@@ -343,3 +343,53 @@ def test_rss_filter_avoids_stopword_false_positives_and_preserves_multi_feed_sta
     finally:
         session.close()
         engine.dispose()
+
+
+def test_understat_maintenance_and_fotmob_turnstile_do_not_error():
+    class _MaintenanceUnderstat:
+        def fetch_league(self, competition_code, season_start_year):
+            html = "<html><body>Understat.com We will come back soon</body></html>"
+            return FetchResult(
+                source_name="understat",
+                source_url="https://understat.com/league/EPL/2026",
+                fetched_at=datetime(2026, 12, 13, 10, 0, tzinfo=UTC),
+                http_status=200,
+                schema_version="html-v1",
+                payload=html,
+                payload_hash=hash_text(html),
+                raw_text=html,
+            )
+
+        @staticmethod
+        def parse_team_seasons(raw_text):
+            raise AssertionError("should skip parse on maintenance page")
+
+    class _TurnstileFotMob:
+        def fetch_league_fixtures(self, competition_code, season_year):
+            raise AdapterHTTPError(
+                "GET https://www.fotmob.com/api/data/leagues returned 403"
+            )
+
+        def close(self):
+            pass
+
+    engine, session = _session()
+    try:
+        from packages.ingest import evidence as evidence_mod
+
+        orig_fotmob = evidence_mod.FotMobAdapter
+        evidence_mod.FotMobAdapter = lambda *a, **kw: _TurnstileFotMob()
+        try:
+            match = _seed(session)
+            status = collect_match_evidence(
+                session,
+                match,
+                AdapterBundle(understat=_MaintenanceUnderstat()),
+                _settings(),
+            )
+            assert status["xg"] == "missing:understat_maintenance,fotmob_turnstile"
+        finally:
+            evidence_mod.FotMobAdapter = orig_fotmob
+    finally:
+        session.close()
+        engine.dispose()

@@ -41,7 +41,11 @@ class Settings(BaseSettings):
         "https://feeds.bbci.co.uk/sport/football/rss.xml,"
         "https://www.theguardian.com/football/rss,"
         "https://www.skysports.com/rss/12040,"
-        "https://www.espn.com/espn/rss/soccer/news"
+        "https://www.espn.com/espn/rss/soccer/news,"
+        "https://football-italia.net/feed/,"
+        "https://www.football-espana.net/feed,"
+        "https://newsfeed.kicker.de/news/bundesliga,"
+        "https://frenchfootballweekly.com/feed/"
     )
     max_total_exposure_fraction: Decimal = Decimal("0.20")
 

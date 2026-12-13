@@ -58,7 +58,7 @@ FPL_PAYLOAD = {
 }
 
 NO_LIMIT = MinIntervalRateLimiter(0.0)
-PL_LINEUPS_URL = "https://footballapi.pulselive.com/football/fixtures/999/lineups"
+PL_LINEUPS_URL = "https://footballapi.pulselive.com/football/fixtures/999"
 FPL_BOOTSTRAP_URL = "https://fantasy.premierleague.com/api/bootstrap-static/"
 
 
@@ -333,3 +333,89 @@ def test_fpl_fetch_keeps_provenance_and_is_not_verified():
     assert result.payload == FPL_PAYLOAD
     assert result.payload_hash == hash_text(result.raw_text)
     assert not hasattr(result, "verified")
+
+
+def test_pulselive_parses_live_team_lists_and_fixtures():
+    comp_seasons = {
+        "content": [
+            {"id": 841.0, "label": "English Premier League Season 2026/2027"},
+            {"id": 777.0, "label": "2025/26"},
+        ]
+    }
+    assert PlPulseliveAdapter.resolve_compseason_id(comp_seasons, 2026) == 841
+    fixtures_payload = {
+        "content": [
+            {
+                "id": 129065.0,
+                "kickoff": {"millis": 1797179400000.0},
+                "teams": [
+                    {"team": {"id": 5, "name": "Coventry City"}},
+                    {"team": {"id": 2, "name": "Aston Villa"}},
+                ],
+            }
+        ]
+    }
+    fixtures = PlPulseliveAdapter.parse_fixtures(fixtures_payload)
+    assert len(fixtures) == 1
+    assert fixtures[0].fixture_id == 129065
+    assert fixtures[0].home_name == "Coventry City"
+
+    fixture_detail = {
+        "teams": [
+            {"team": {"id": 5, "name": "Coventry City"}},
+            {"team": {"id": 2, "name": "Aston Villa"}},
+        ],
+        "teamLists": [
+            {
+                "teamId": 5,
+                "formation": {"label": "4-2-3-1"},
+                "lineup": [
+                    {
+                        "id": 1001,
+                        "matchPosition": "G",
+                        "name": {"display": "Home Keeper"},
+                    }
+                ],
+                "substitutes": [
+                    {
+                        "id": 1002,
+                        "matchPosition": "D",
+                        "name": {"display": "Home Sub"},
+                    }
+                ],
+            },
+            {
+                "teamId": 2,
+                "formation": None,
+                "lineup": [
+                    {
+                        "id": 2001,
+                        "matchPosition": "F",
+                        "name": {"display": "Away Striker"},
+                    }
+                ],
+                "substitutes": [],
+            },
+        ],
+    }
+    lineups = PlPulseliveAdapter.parse_lineups(fixture_detail)
+    assert len(lineups) == 2
+    assert lineups[0].team_side == "home"
+    assert lineups[0].formation == "4-2-3-1"
+    assert lineups[0].starters[0].name == "Home Keeper"
+    assert lineups[0].starters[0].position == "G"
+    assert lineups[1].team_side == "away"
+    assert lineups[1].starters[0].name == "Away Striker"
+
+    assert (
+        PlPulseliveAdapter.parse_lineups(
+            {
+                "teams": [
+                    {"team": {"id": 5, "name": "Coventry City"}},
+                    {"team": {"id": 2, "name": "Aston Villa"}},
+                ],
+                "teamLists": [],
+            }
+        )
+        == []
+    )
