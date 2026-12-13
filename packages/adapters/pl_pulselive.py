@@ -188,6 +188,7 @@ class PlPulseliveAdapter(BaseAdapter):
         *,
         statuses: str = "U,L",
         page_size: int = 100,
+        page: int = 0,
     ) -> FetchResult:
         validated_season = _positive_int(comp_season_id, "comp_season_id")
         return self._get_json(
@@ -198,6 +199,7 @@ class PlPulseliveAdapter(BaseAdapter):
                 "statuses": statuses,
                 "sort": "asc",
                 "pageSize": str(page_size),
+                "page": str(page),
             },
             headers=self._official_headers(),
         )

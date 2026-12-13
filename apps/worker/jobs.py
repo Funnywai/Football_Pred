@@ -459,8 +459,20 @@ def _link_pulselive_epl(
     )
     if comp_season_id is None:
         return 0
-    fixtures_res = adapter.fetch_fixtures(comp_season_id, statuses="U,L,C")
-    fixtures = PlPulseliveAdapter.parse_fixtures(fixtures_res.payload)
+    fixtures = []
+    for page in range(3):
+        fixtures_res = adapter.fetch_fixtures(
+            comp_season_id, statuses="U,L", page_size=100, page=page
+        )
+        fixtures.extend(PlPulseliveAdapter.parse_fixtures(fixtures_res.payload))
+        page_info = (
+            fixtures_res.payload.get("pageInfo")
+            if isinstance(fixtures_res.payload, dict)
+            else None
+        )
+        num_pages = int(page_info.get("numPages", 1)) if isinstance(page_info, dict) else 1
+        if page + 1 >= num_pages:
+            break
     return link_pulselive_matches(session, fixtures, competition_code="EPL")
 
 
