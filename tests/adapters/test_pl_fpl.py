@@ -201,6 +201,10 @@ def test_pulselive_fetch_500_raises_http_error():
 
 def test_fpl_availability_maps_doubtful_and_unavailable():
     payload = _fpl_payload()
+    payload["element_types"] = [
+        {"id": 3, "singular_name_short": "MID"},
+        {"id": 4, "singular_name_short": "FWD"},
+    ]
     payload["elements"].extend(
         [
             {
@@ -210,14 +214,24 @@ def test_fpl_availability_maps_doubtful_and_unavailable():
                 "status": "d",
                 "news": "Knock",
                 "chance_of_playing_next_round": 50,
+                "element_type": 3,
             },
             {
                 "id": 105,
                 "web_name": "Out",
                 "team": 1,
                 "status": "u",
-                "news": "",
+                "news": "Joined club on loan",
                 "chance_of_playing_next_round": 0,
+            },
+            {
+                "id": 106,
+                "web_name": "Ineligible",
+                "team": 1,
+                "status": "n",
+                "news": "Ineligible to face parent club",
+                "chance_of_playing_next_round": 0,
+                "element_type": 4,
             },
         ]
     )
@@ -226,8 +240,12 @@ def test_fpl_availability_maps_doubtful_and_unavailable():
 
     assert rows[3].status is AvailabilityStatus.DOUBTFUL
     assert rows[3].provider_status == "d"
+    assert rows[3].position == "MID"
     assert rows[4].status is AvailabilityStatus.DOUBTFUL
     assert rows[4].provider_status == "u"
+    assert rows[5].status is AvailabilityStatus.SUSPENSION
+    assert rows[5].provider_status == "n"
+    assert rows[5].position == "FWD"
 
 
 def test_fpl_rejects_unknown_status():

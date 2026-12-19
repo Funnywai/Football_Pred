@@ -860,21 +860,26 @@ def _player_id_for_fpl(
     *,
     fpl_id: int,
     name: str,
+    position: str | None = None,
 ) -> uuid.UUID:
     player = session.scalar(select(Player).where(Player.fpl_id == fpl_id))
     if player is not None:
         if player.team_id is None:
             player.team_id = team_id
+        if position and not player.position:
+            player.position = position
         return player.id
     player = session.scalar(
         select(Player).where(Player.team_id == team_id, Player.name == name)
     )
     if player is None:
-        player = Player(name=name, team_id=team_id, fpl_id=fpl_id)
+        player = Player(name=name, team_id=team_id, fpl_id=fpl_id, position=position)
         session.add(player)
         session.flush()
     else:
         player.fpl_id = fpl_id
+        if position and not player.position:
+            player.position = position
         session.flush()
     return player.id
 
@@ -903,7 +908,11 @@ def _ingest_fpl_availability(
     match_team_ids = {match.home_team_id, match.away_team_id}
     persisted = 0
     for item in rows:
-        if item.status is AvailabilityStatus.AVAILABLE:
+        # Skip fully available players and departed/loaned-out ('u') entries.
+        if (
+            item.status is AvailabilityStatus.AVAILABLE
+            or item.provider_status.lower() == "u"
+        ):
             continue
         if item.team_name not in resolved_teams:
             try:
@@ -920,6 +929,7 @@ def _ingest_fpl_availability(
             team_id,
             fpl_id=item.fpl_id,
             name=item.web_name,
+            position=item.position,
         )
         row = session.scalar(
             select(Availability).where(

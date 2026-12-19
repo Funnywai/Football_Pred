@@ -1804,6 +1804,7 @@ def test_check_lineup_uses_pulselive_and_fpl_and_skips_turnstile_fotmob(session)
                 "fpl",
                 {
                     "teams": [{"id": 1, "name": "Arsenal"}, {"id": 6, "name": "Chelsea"}],
+                    "element_types": [{"id": 3, "singular_name_short": "MID"}],
                     "elements": [
                         {
                             "id": 101,
@@ -1812,6 +1813,7 @@ def test_check_lineup_uses_pulselive_and_fpl_and_skips_turnstile_fotmob(session)
                             "status": "d",
                             "news": "Hamstring knock",
                             "chance_of_playing_next_round": 50,
+                            "element_type": 3,
                         },
                         {
                             "id": 102,
@@ -1820,6 +1822,14 @@ def test_check_lineup_uses_pulselive_and_fpl_and_skips_turnstile_fotmob(session)
                             "status": "a",
                             "news": "",
                             "chance_of_playing_next_round": None,
+                        },
+                        {
+                            "id": 103,
+                            "web_name": "Loanee",
+                            "team": 1,
+                            "status": "u",
+                            "news": "Has joined Getafe on loan",
+                            "chance_of_playing_next_round": 0,
                         },
                     ],
                 },
@@ -1851,6 +1861,8 @@ def test_check_lineup_uses_pulselive_and_fpl_and_skips_turnstile_fotmob(session)
     assert avails[0].source == "fpl"
     assert avails[0].status.value == "doubtful"
     assert "Hamstring knock" in (avails[0].reason or "")
+    saka = session.query(Player).filter(Player.fpl_id == 101).one()
+    assert saka.position == "MID"
 
 
 def test_check_lineup_handles_fotmob_403_without_crashing(session):

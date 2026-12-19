@@ -19,6 +19,7 @@ _FPL_STATUS = {
     "a": AvailabilityStatus.AVAILABLE,
     "d": AvailabilityStatus.DOUBTFUL,
     "i": AvailabilityStatus.INJURY,
+    "n": AvailabilityStatus.SUSPENSION,
     "s": AvailabilityStatus.SUSPENSION,
     "u": AvailabilityStatus.DOUBTFUL,
 }
@@ -35,6 +36,7 @@ class FplPlayerStatus:
     provider_status: str
     news: str | None
     chance_of_playing: int | None
+    position: str | None = None
 
 
 def _as_object(value: object, label: str) -> dict[str, object]:
@@ -127,6 +129,19 @@ class FplAdapter(BaseAdapter):
             if team_id in teams:
                 raise AdapterSchemaError(f"duplicate FPL team id {team_id}")
             teams[team_id] = _required_string(team.get("name"), f"{label}.name")
+        element_types: dict[int, str] = {}
+        raw_element_types = root.get("element_types")
+        if isinstance(raw_element_types, list):
+            for index, raw in enumerate(raw_element_types):
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    et_id = _positive_int(raw.get("id"), f"element_types[{index}].id")
+                except AdapterSchemaError:
+                    continue
+                short = raw.get("singular_name_short")
+                if isinstance(short, str) and short.strip():
+                    element_types[et_id] = short.strip()
         rows: list[FplPlayerStatus] = []
         for index, raw in enumerate(_required_list(root, "elements")):
             label = f"elements[{index}]"
@@ -143,6 +158,8 @@ class FplAdapter(BaseAdapter):
                 raise AdapterSchemaError(
                     f"unknown FPL team {team_id} for element {fpl_id}"
                 )
+            raw_et = element.get("element_type")
+            position = element_types.get(raw_et) if isinstance(raw_et, int) else None
             rows.append(
                 FplPlayerStatus(
                     fpl_id=fpl_id,
@@ -154,6 +171,7 @@ class FplAdapter(BaseAdapter):
                     chance_of_playing=_chance_of_playing(
                         element.get("chance_of_playing_next_round"), fpl_id
                     ),
+                    position=position,
                 )
             )
         return rows
