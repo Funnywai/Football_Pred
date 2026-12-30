@@ -46,7 +46,7 @@ class HilDecision(BaseModel):
 
     line: str | None = None
     probabilities: dict[Literal["H", "L"], Decimal] | None = None
-    recommended_side: Literal["H", "L", "abstain"] = "abstain"
+    recommended_side: Literal["H", "L", "auto", "abstain"] = "abstain"
     recommended_stake_pct: Decimal = Field(default=Decimal(0), ge=0, le=1)
     confidence: Decimal = Field(default=Decimal(0), ge=0, le=1)
     reasoning: str = ""
@@ -80,8 +80,8 @@ class HilDecision(BaseModel):
             raise ValueError("non-abstaining HIL decision must include probabilities")
         if not (self.line or "").strip():
             raise ValueError("non-abstaining HIL decision must include line")
-        if self.recommended_side not in HIL_OUTCOMES:
-            raise ValueError("non-abstaining HIL decision must recommend H or L")
+        if self.recommended_side not in (*HIL_OUTCOMES, "auto"):
+            raise ValueError("non-abstaining HIL decision must recommend H, L, or auto")
         return self
 
 
@@ -90,7 +90,7 @@ class MainAgentDecision(BaseModel):
 
     report: dict[str, Any]
     probabilities: dict[Literal["H", "D", "A"], Decimal]
-    recommended_side: Literal["H", "D", "A", "abstain"]
+    recommended_side: Literal["H", "D", "A", "auto", "abstain"]
     recommended_stake_pct: Decimal = Field(ge=0, le=1)
     confidence: Decimal = Field(ge=0, le=1)
     evidence_refs: list[str] = Field(default_factory=list)

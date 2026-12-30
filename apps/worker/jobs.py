@@ -58,6 +58,7 @@ from packages.feedback.service import (
     ensure_g1_versions,
 )
 from packages.ingest.aliases import resolve_team_id
+from packages.ingest.evidence import collect_match_evidence
 from packages.ingest.linking import (
     link_fotmob_matches,
     link_pulselive_matches,
@@ -693,6 +694,23 @@ def run_match_trigger(match_id: str, trigger: str) -> dict[str, object]:
         except Exception:
             session.commit()
             raise
+        if trigger == "T-3h" and result["status"] in {"ingested", "no_offer"}:
+            # Collect pre-match evidence (xG, standings, news, weather) at T-3h
+            # so deterministic T-30m models and T-28m LLM runs share fresh evidence.
+            try:
+                result["evidence"] = collect_match_evidence(
+                    session,
+                    match,
+                    adapters,
+                    settings,
+                )
+            except Exception:
+                session.rollback()
+                logger.warning(
+                    "best-effort T-3h evidence collection failed for %s",
+                    match.id,
+                    exc_info=True,
+                )
         if result["status"] == "no_offer":
             session.commit()
             raise OddsNotOfferedError(f"{match_id} {trigger} HKJC pool not offered")

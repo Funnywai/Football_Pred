@@ -497,7 +497,7 @@ def test_assistant_v3_rejects_negative_ev_and_records_calibration():
             select(ModelPrediction).where(ModelPrediction.match_id == match.id)
         ).all()
         assert len(preds) == 3
-        assert {p.model_version for p in preds} == {"llm-assistant-v3"}
+        assert {p.model_version for p in preds} == {"llm-assistant-v4"}
         assert session.scalar(select(DecisionLog).where(DecisionLog.match_id == match.id)) is not None
     finally:
         session.close()
@@ -574,7 +574,7 @@ def test_evidence_packet_v3_includes_devig_movement_players_and_role_slicing():
         packet, _digest = build_evidence_packet(session, match.id, as_of=NOW, stage="T-30m")
         assert packet["market"]["power_devig_implied"]
         assert "opening_odds" in packet["market"]["market_movement"]
-        assert packet["quantitative_model"]["model_version"] == "dc-elo-v4"
+        assert packet["quantitative_model"]["model_version"] == "dc-elo-v5"
         assert packet["lineups"][0]["starters"][0]["name"] == "David Raya"
         assert packet["availability"][0]["player"] == "Bukayo Saka"
 
@@ -738,8 +738,8 @@ def test_assistant_runs_dual_had_and_isolated_hil_lane():
         )
         assert len(preds) == 5
         assert {p.model_version for p in preds} == {
-            "llm-assistant-v3",
-            "llm-assistant-hil-v1",
+            "llm-assistant-v4",
+            "llm-assistant-hil-v2",
         }
         hil_preds = [p for p in preds if p.market == MarketType.HIL]
         assert len(hil_preds) == 2
@@ -1076,6 +1076,185 @@ def test_hil_abstain_with_probabilities_records_calibration_without_bet():
         assert session.scalar(
             select(DecisionLog).where(DecisionLog.experiment_id == hil_exp.id)
         ) is not None
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_evidence_packet_v5_exposes_fair_devig_secondary_had_and_hil_priors():
+    from packages.db.models import EvidenceRecord
+    from packages.llm.evidence import build_evidence_packet
+    from packages.llm.research_assistant import _role_slice
+
+    engine, session = _session()
+    try:
+        match, _had_snap = _seed(session)
+        _seed_hil_snapshot(session, match, line="2.5", over_odds="1.95", under_odds="1.85")
+        hdc_snap = OddsSnapshot(
+            match_id=match.id,
+            market=MarketType.HDC,
+            snapshot_kind=SnapshotKind.T30M,
+            snapshot_at=NOW,
+            query_version="test",
+            payload_hash="hdc-hash-v5",
+            run_id="hdc-run",
+        )
+        session.add(hdc_snap)
+        session.flush()
+        for idx, (side, price) in enumerate(((Side.H, "1.90"), (Side.A, "1.92"))):
+            session.add(
+                MarketLine(
+                    snapshot_id=hdc_snap.id,
+                    odds_type=MarketType.HDC,
+                    condition_raw="0.0/-0.5",
+                    line_index=idx,
+                    side=side,
+                    odds_decimal=D(price),
+                    pool_status="SELLINGSTARTED",
+                    line_status="AVAILABLE",
+                    is_main=True,
+                    offer_early_settlement=False,
+                )
+            )
+        session.add(
+            EvidenceRecord(
+                match_id=match.id,
+                kind="news",
+                source_name="rss",
+                available_at=NOW - timedelta(minutes=5),
+                fetched_at=NOW - timedelta(minutes=5),
+                payload={"items": [{"title": "Striker ruled out", "summary": "ankle injury"}]},
+                payload_hash="news-injury-1",
+            )
+        )
+        session.commit()
+
+        packet, _ = build_evidence_packet(session, match.id, as_of=NOW, stage="T-30m")
+        assert packet["market"]["fair_devig_implied"]
+        qm = packet["quantitative_model"]
+        assert qm["model_version"] == "dc-elo-v5"
+        assert "secondary_implied_had" in qm and qm["secondary_implied_had"] is not None
+        assert "hil_probabilities" in qm and qm["hil_probabilities"] is not None
+        assert "pure_hil" in qm["hil_probabilities"]
+        assert "blended_hil" in qm["hil_probabilities"]
+        assert "expected_total_goals" in qm["hil_probabilities"]
+
+        avail_slice, _ = _role_slice("availability_agent", packet, set(packet["source_refs"]))
+        assert "evidence" in avail_slice and "news" in avail_slice["evidence"]
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_assistant_auto_side_selects_best_kelly_had_and_hil_with_v4_gates():
+    engine, session = _session()
+    try:
+        match, had_snap = _seed(session)
+        # Update HAD odds so A=4.50 has EV=+8% (p=0.24) while H/D are negative EV.
+        for line in session.scalars(select(MarketLine).where(MarketLine.snapshot_id == had_snap.id)).all():
+            if line.side is Side.H:
+                line.odds_decimal = D("1.65")
+            elif line.side is Side.D:
+                line.odds_decimal = D("3.60")
+            elif line.side is Side.A:
+                line.odds_decimal = D("4.50")
+        session.commit()
+        # HIL Over 2.5 at 2.00 with p=0.51 -> EV=+2.0% (>= 1.5% v2 threshold, < 3.0% old threshold)
+        _seed_hil_snapshot(session, match, line="2.5", over_odds="2.00", under_odds="1.80")
+
+        refs = [f"match:{match.id}"]
+        responses = [
+            _finding_with_totals(agent_id, refs[0], totals_direction="H")
+            for agent_id, _name, _scope in ROLE_AGENTS
+        ]
+        responses.append(
+            json.dumps(
+                {
+                    "report": {
+                        "summary": "Calibrated forecast delegated to risk engine.",
+                        "key_findings": ["away underpriced", "slight over lean"],
+                        "market_view": "value on away and over",
+                        "risks": ["variance"],
+                        "reasoning": "auto selection",
+                    },
+                    "probabilities": {"H": 0.52, "D": 0.24, "A": 0.24},
+                    "recommended_side": "auto",
+                    "recommended_stake_pct": 0.0,
+                    "confidence": 0.65,
+                    "evidence_refs": refs,
+                    "abstain": False,
+                    "abstain_reason": None,
+                    "hil": {
+                        "line": "2.5",
+                        "probabilities": {"H": 0.51, "L": 0.49},
+                        "recommended_side": "auto",
+                        "recommended_stake_pct": 0.0,
+                        "confidence": 0.60,
+                        "reasoning": "綜合進球預期略高於 2.5 球盤口。",
+                        "abstain": False,
+                        "abstain_reason": None,
+                    },
+                }
+            )
+        )
+
+        result = run_llm_research_assistant(
+            session,
+            match.id,
+            provider=MockProvider(responses),
+            as_of=NOW,
+            max_workers=1,
+        )
+
+        assert result["status"] == "bet"
+        assert result["recommended_side"] == "A"
+        assert result["risk"]["accepted"] is True
+        assert result["risk"]["selection"] == "A"
+        assert result["hil_decision"]["recommended_side"] == "H"
+        assert result["hil_risk"]["accepted"] is True
+        assert result["hil_risk"]["selection"] == "H"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_assistant_caps_decimal_fraction_stake_without_dividing_by_100():
+    engine, session = _session()
+    try:
+        match, _snapshot = _seed(session)
+        refs = [f"match:{match.id}"]
+        responses = [
+            _finding(agent_id, refs[0]) for agent_id, _name, _scope in ROLE_AGENTS
+        ]
+        responses.append(
+            json.dumps(
+                {
+                    "report": {
+                        "summary": "model sent 0.03 meaning 3% decimal fraction",
+                        "key_findings": [],
+                        "market_view": "fair",
+                        "risks": [],
+                        "reasoning": "capped cleanly at 2%",
+                    },
+                    "probabilities": {"H": 0.5, "D": 0.3, "A": 0.2},
+                    "recommended_side": "H",
+                    "recommended_stake_pct": 0.03,
+                    "confidence": 0.7,
+                    "evidence_refs": refs,
+                    "abstain": False,
+                    "abstain_reason": None,
+                }
+            )
+        )
+        result = run_llm_research_assistant(
+            session,
+            match.id,
+            provider=MockProvider(responses),
+            max_workers=1,
+        )
+
+        assert result["status"] == "bet"
+        assert result["recommended_stake_pct"] == "0.02"
     finally:
         session.close()
         engine.dispose()

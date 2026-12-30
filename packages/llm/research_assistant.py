@@ -41,9 +41,19 @@ from packages.llm.risk import (
 from packages.shared.config import get_settings
 from packages.shared.time import ensure_utc, utc_now
 
-PROMPT_VERSION = "research-v4"
+PROMPT_VERSION = "research-v5"
 MIN_ACTIVE_FINDINGS = 2
-_DEFAULT_PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm" / "research_v4"
+_DEFAULT_PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm" / "research_v5"
+_PERCENT_STYLE_STAKE_THRESHOLD = Decimal("0.10")
+
+
+def _normalize_stake_pct(requested: Decimal) -> Decimal:
+    """Normalize LLM stake fractions without crushing 3%-10% decimal fractions."""
+    if requested <= MAX_SINGLE_BET_FRACTION:
+        return requested
+    if requested > _PERCENT_STYLE_STAKE_THRESHOLD:
+        return min(requested / Decimal(100), MAX_SINGLE_BET_FRACTION)
+    return MAX_SINGLE_BET_FRACTION
 
 
 def _role_slice(
@@ -70,6 +80,8 @@ def _role_slice(
         sliced["lineups"] = packet.get("lineups")
         sliced["availability"] = packet.get("availability")
         sliced["recent_matches_all"] = packet.get("recent_matches_all")
+        if "news" in evidence:
+            sliced["evidence"] = {"news": evidence["news"]}
     elif agent_id == "environment_agent":
         sliced["schedule_context"] = packet.get("schedule_context")
         sliced["recent_matches_all"] = packet.get("recent_matches_all")
@@ -147,7 +159,7 @@ def _main_user_prompt(
     "reasoning": "string"
   },
   "probabilities": {"H": 0.0, "D": 0.0, "A": 0.0},
-  "recommended_side": "H|D|A|abstain",
+  "recommended_side": "H|D|A|auto|abstain",
   "recommended_stake_pct": 0.0,
   "confidence": 0.0,
   "evidence_refs": ["string"],
@@ -156,11 +168,11 @@ def _main_user_prompt(
   "hil": {
     "line": "2.5",
     "probabilities": {"H": 0.5, "L": 0.5},
-    "recommended_side": "H|L|abstain",
+    "recommended_side": "H|L|auto|abstain",
     "recommended_stake_pct": 0.0,
     "confidence": 0.0,
     "reasoning": "string",
-    "abstain": true,
+    "abstain": false,
     "abstain_reason": null
   }
 }"""
@@ -431,10 +443,10 @@ def run_llm_research_assistant(
                     + str(last_error)
                     + "\n\nReturn ONE complete JSON object with ALL of: report, "
                     "probabilities (H, D, A numeric values summing to 1), "
-                    "recommended_side (H|D|A|abstain), recommended_stake_pct "
-                    "(0 when abstaining), confidence, evidence_refs, abstain, "
+                    "recommended_side (H|D|A|auto|abstain), recommended_stake_pct "
+                    "(0 when abstaining or using auto), confidence, evidence_refs, abstain, "
                     "abstain_reason, and optional hil object (line, "
-                    "probabilities H/L summing to 1, recommended_side H|L|abstain, "
+                    "probabilities H/L summing to 1, recommended_side H|L|auto|abstain, "
                     "recommended_stake_pct, confidence, reasoning, abstain, "
                     "abstain_reason). Even when abstaining you MUST include "
                     "probabilities, recommended_side='abstain', "
@@ -463,14 +475,10 @@ def run_llm_research_assistant(
         return _result(run, findings, None, None)
 
     requested_stake_pct = decision.recommended_stake_pct
-    if requested_stake_pct > MAX_SINGLE_BET_FRACTION:
+    normalized_stake_pct = _normalize_stake_pct(requested_stake_pct)
+    if normalized_stake_pct != requested_stake_pct:
         decision = decision.model_copy(
-            update={
-                "recommended_stake_pct": min(
-                    requested_stake_pct / Decimal(100),
-                    MAX_SINGLE_BET_FRACTION,
-                )
-            }
+            update={"recommended_stake_pct": normalized_stake_pct}
         )
 
     run.raw_response = response.content
@@ -506,6 +514,8 @@ def run_llm_research_assistant(
             ),
         }
         run.status = "bet" if risk.accepted else "no_bet"
+        if decision.recommended_side == "auto":
+            run.recommended_side = risk.selection if risk.accepted and risk.selection else "abstain"
         record_assistant_calibration(
             session,
             experiment=experiment,
@@ -534,14 +544,10 @@ def run_llm_research_assistant(
     hil_decision = decision.hil
     if hil_decision is not None:
         hil_requested_stake_pct = hil_decision.recommended_stake_pct
-        if hil_requested_stake_pct > MAX_SINGLE_BET_FRACTION:
+        hil_normalized_stake_pct = _normalize_stake_pct(hil_requested_stake_pct)
+        if hil_normalized_stake_pct != hil_requested_stake_pct:
             hil_decision = hil_decision.model_copy(
-                update={
-                    "recommended_stake_pct": min(
-                        hil_requested_stake_pct / Decimal(100),
-                        MAX_SINGLE_BET_FRACTION,
-                    )
-                }
+                update={"recommended_stake_pct": hil_normalized_stake_pct}
             )
             decision = decision.model_copy(update={"hil": hil_decision})
         run.hil_decision = hil_decision.model_dump(mode="json")
@@ -579,6 +585,13 @@ def run_llm_research_assistant(
                     else None
                 ),
             }
+            if hil_decision.recommended_side == "auto" and isinstance(run.hil_decision, dict):
+                run.hil_decision = {
+                    **run.hil_decision,
+                    "recommended_side": (
+                        hil_risk.selection if hil_risk.accepted and hil_risk.selection else "abstain"
+                    ),
+                }
             record_hil_calibration(
                 session,
                 experiment=hil_experiment,
@@ -592,6 +605,13 @@ def run_llm_research_assistant(
             )
         else:
             run.hil_risk = None
+            if hil_decision.recommended_side == "auto" and isinstance(run.hil_decision, dict):
+                run.hil_decision = {
+                    **run.hil_decision,
+                    "recommended_side": (
+                        hil_risk.selection if hil_risk.accepted and hil_risk.selection else "abstain"
+                    ),
+                }
             record_hil_calibration(
                 session,
                 experiment=hil_experiment,

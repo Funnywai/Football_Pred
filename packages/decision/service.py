@@ -45,10 +45,19 @@ from packages.models.dixon_coles import (
     V3_PURE_MODEL_VERSION,
     V4_MODEL_VERSION,
     V4_PURE_MODEL_VERSION,
+    V5_K_ELO,
+    V5_L2_PENALTY,
+    V5_MAX_STAT_WEIGHT,
+    V5_MODEL_VERSION,
+    V5_PURE_MODEL_VERSION,
+    V5_SECONDARY_MARKET_WEIGHT,
+    V5_STAT_PRIOR_MATCHES,
     extract_team_xg_rates,
     fit_dc_glm_ratings,
     fit_dc_glm_v4_ratings,
+    fit_dc_glm_v5_ratings,
     predict_dc_elo_had,
+    predict_dc_elo_v5_had,
 )
 from packages.models.poisson import (
     MODEL_VERSION,
@@ -74,6 +83,7 @@ MIN_STAKE: Final[Decimal] = Decimal("1.00")
 STRATEGY_VERSION: Final[str] = "g1"
 V3_STRATEGY_VERSION: Final[str] = "g2"
 V4_STRATEGY_VERSION: Final[str] = "g3"
+V5_STRATEGY_VERSION: Final[str] = "g4"
 G2_MIN_EDGE: Final[Decimal] = Decimal("0.03")
 G2_MAX_CREDIBLE_EDGE: Final[Decimal] = Decimal("0.25")
 G2_MAX_ODDS: Final[Decimal] = Decimal("4.00")
@@ -81,6 +91,12 @@ G2_MIN_WIN_PROBABILITY: Final[Decimal] = Decimal("0.28")
 G2_MIN_TEAM_EFFECTIVE_MATCHES: Final[Decimal] = Decimal("5.0")
 G3_FULL_SAMPLE_MATCHES: Final[Decimal] = Decimal("8.0")
 G3_UNCONFIRMED_LINEUP_SCALE: Final[Decimal] = Decimal("0.75")
+G4_MIN_EDGE: Final[Decimal] = Decimal("0.02")
+G4_MAX_CREDIBLE_EDGE: Final[Decimal] = Decimal("0.25")
+G4_MAX_ODDS: Final[Decimal] = Decimal("5.00")
+G4_MIN_WIN_PROBABILITY: Final[Decimal] = Decimal("0.22")
+G4_MIN_TEAM_EFFECTIVE_MATCHES: Final[Decimal] = Decimal("3.0")
+G4_FRACTIONAL_KELLY: Final[Decimal] = Decimal("0.20")
 CHALLENGER_LANE: Final[str] = "challenger"
 CHALLENGER_WEIGHT: Final[Decimal] = Decimal("0.50")
 HAD_LINE_KEY: Final[str] = "0.0"
@@ -100,6 +116,7 @@ _PREDICTION_COMPETITIONS: Final[frozenset[str]] = frozenset(
 )
 _DECISION_TRIGGER: Final[str] = "T-30m"
 _DEGRADED_SOURCE_LOOKBACK: Final[timedelta] = timedelta(minutes=30)
+_CRITICAL_BETTING_SOURCES: Final[frozenset[str]] = frozenset({"hkjc"})
 # An audit log can only move forward through these states. A retry may never
 # turn a placed paper bet back into a skip.
 _STATUS_RANK: Final[dict[str, int]] = {
@@ -282,8 +299,10 @@ def _expected_kelly_growth(
     distribution: dict | object,
     odds: Decimal,
     kelly: Decimal,
+    *,
+    fractional_kelly: Decimal = FRACTIONAL_KELLY,
 ) -> float:
-    frac = float(kelly * FRACTIONAL_KELLY)
+    frac = float(kelly * fractional_kelly)
     if frac <= 0.0:
         return 0.0
     total = 0.0
@@ -367,17 +386,62 @@ def _register_experiment_versions(
             {},
             {},
         )
-    if strategy_version in (V3_STRATEGY_VERSION, V4_STRATEGY_VERSION):
+    elif model_version == V5_MODEL_VERSION:
+        _ = ensure_model_version(
+            session,
+            V5_MODEL_VERSION,
+            "dixon_coles_elo_v5_hybrid",
+            {
+                "half_life_days": 180,
+                "l2": V5_L2_PENALTY,
+                "comp_l2": 15.0,
+                "seasonal_reversion": 0.25,
+                "rho": -0.06,
+                "k_elo": V5_K_ELO,
+                "elo_home_advantage_predict": 0.0,
+                "k_rest": DEFAULT_K_REST,
+                "xg_weight": DEFAULT_XG_WEIGHT,
+                "max_stat_weight": V5_MAX_STAT_WEIGHT,
+                "prior_matches": V5_STAT_PRIOR_MATCHES,
+                "secondary_market_weight": V5_SECONDARY_MARKET_WEIGHT,
+                "devig": "adaptive+exact_ipf_hdc_hil",
+            },
+            {},
+            {},
+        )
+    elif model_version == V5_PURE_MODEL_VERSION:
+        _ = ensure_model_version(
+            session,
+            V5_PURE_MODEL_VERSION,
+            "dixon_coles_elo_v5_pure",
+            {
+                "half_life_days": 180,
+                "l2": V5_L2_PENALTY,
+                "comp_l2": 15.0,
+                "seasonal_reversion": 0.25,
+                "rho": -0.06,
+                "k_elo": V5_K_ELO,
+                "elo_home_advantage_predict": 0.0,
+                "k_rest": DEFAULT_K_REST,
+                "xg_weight": DEFAULT_XG_WEIGHT,
+            },
+            {},
+            {},
+        )
+    if strategy_version in (V3_STRATEGY_VERSION, V4_STRATEGY_VERSION, V5_STRATEGY_VERSION):
+        is_g4 = strategy_version == V5_STRATEGY_VERSION
         policy_params: dict[str, object] = {
-            "min_edge": str(G2_MIN_EDGE),
-            "max_credible_edge": str(G2_MAX_CREDIBLE_EDGE),
-            "max_odds": str(G2_MAX_ODDS),
-            "min_win_probability": str(G2_MIN_WIN_PROBABILITY),
-            "min_team_effective_matches": str(G2_MIN_TEAM_EFFECTIVE_MATCHES),
-            "fractional_kelly": str(FRACTIONAL_KELLY),
+            "min_edge": str(G4_MIN_EDGE if is_g4 else G2_MIN_EDGE),
+            "max_credible_edge": str(G4_MAX_CREDIBLE_EDGE if is_g4 else G2_MAX_CREDIBLE_EDGE),
+            "max_odds": str(G4_MAX_ODDS if is_g4 else G2_MAX_ODDS),
+            "min_win_probability": str(G4_MIN_WIN_PROBABILITY if is_g4 else G2_MIN_WIN_PROBABILITY),
+            "min_team_effective_matches": str(
+                G4_MIN_TEAM_EFFECTIVE_MATCHES if is_g4 else G2_MIN_TEAM_EFFECTIVE_MATCHES
+            ),
+            "fractional_kelly": str(G4_FRACTIONAL_KELLY if is_g4 else FRACTIONAL_KELLY),
             "max_stake_fraction": str(MAX_STAKE_FRACTION),
         }
-        if strategy_version == V4_STRATEGY_VERSION:
+        if strategy_version in (V4_STRATEGY_VERSION, V5_STRATEGY_VERSION):
             policy_params.update(
                 {
                     "ranking": "expected_kelly_growth",
@@ -398,18 +462,24 @@ def _g2_rejection_reason(
     best_kelly: Decimal,
     best_odds: Decimal,
     best_prob: Decimal,
+    *,
+    min_edge: Decimal = G2_MIN_EDGE,
+    max_credible_edge: Decimal = G2_MAX_CREDIBLE_EDGE,
+    max_odds: Decimal = G2_MAX_ODDS,
+    min_win_probability: Decimal = G2_MIN_WIN_PROBABILITY,
+    strategy_label: str = "g2",
 ) -> str:
-    if best_ev < G2_MIN_EDGE:
-        return f"best EV {best_ev} is below minimum edge {G2_MIN_EDGE}"
-    if best_ev > G2_MAX_CREDIBLE_EDGE:
-        return f"best EV {best_ev} exceeds max credible edge {G2_MAX_CREDIBLE_EDGE}"
-    if best_odds > G2_MAX_ODDS:
-        return f"best side odds {best_odds} exceed max odds {G2_MAX_ODDS}"
-    if best_prob < G2_MIN_WIN_PROBABILITY:
-        return f"best side probability {best_prob} is below minimum {G2_MIN_WIN_PROBABILITY}"
+    if best_ev < min_edge:
+        return f"best EV {best_ev} is below minimum edge {min_edge}"
+    if best_ev > max_credible_edge:
+        return f"best EV {best_ev} exceeds max credible edge {max_credible_edge}"
+    if best_odds > max_odds:
+        return f"best side odds {best_odds} exceed max odds {max_odds}"
+    if best_prob < min_win_probability:
+        return f"best side probability {best_prob} is below minimum {min_win_probability}"
     if best_kelly <= 0:
         return "kelly fraction is not positive"
-    return "no side satisfies g2 risk gates"
+    return f"no side satisfies {strategy_label} risk gates"
 
 
 def _decide_match(
@@ -482,7 +552,41 @@ def _decide_match(
 
     active_model = model_version or MODEL_VERSION
     min_effective_matches: Decimal | None = None
-    if active_model in (V4_MODEL_VERSION, V4_PURE_MODEL_VERSION):
+    if active_model in (V5_MODEL_VERSION, V5_PURE_MODEL_VERSION):
+        dc_ratings = fit_dc_glm_v5_ratings(session, as_of=decision_at)
+        hdc_line, hdc_odds = _load_two_way_main_line(
+            session,
+            match_id=match.id,
+            market=MarketType.HDC,
+            expected_sides=(Side.H, Side.A),
+            as_of=decision_at,
+            max_age=MAX_ODDS_AGE,
+        )
+        hil_line, hil_odds = _load_two_way_main_line(
+            session,
+            match_id=match.id,
+            market=MarketType.HIL,
+            expected_sides=(Side.H, Side.L),
+            as_of=decision_at,
+            max_age=MAX_ODDS_AGE,
+        )
+        dc_result = predict_dc_elo_v5_had(
+            dc_ratings,
+            match.home_team_id,
+            match.away_team_id,
+            odds={side: lines[side].odds_decimal for side in _HAD_SIDES},
+            competition_id=match.competition_id,
+            kickoff_at=match.kickoff_at,
+            xg_stats=xg_stats,
+            hdc_line=hdc_line,
+            hdc_odds=hdc_odds,
+            hil_line=hil_line,
+            hil_odds=hil_odds,
+            pure=(active_model == V5_PURE_MODEL_VERSION),
+        )
+        prediction = dc_result.prediction
+        min_effective_matches = dc_result.min_effective_matches
+    elif active_model in (V4_MODEL_VERSION, V4_PURE_MODEL_VERSION):
         dc_ratings = fit_dc_glm_v4_ratings(session, as_of=decision_at)
         hdc_line, hdc_odds = _load_two_way_main_line(
             session,
@@ -589,6 +693,11 @@ def _decide_match(
             reason="competition is not enabled for paper betting",
         )
 
+    kelly_multiplier = (
+        G4_FRACTIONAL_KELLY
+        if strategy_version == V5_STRATEGY_VERSION
+        else FRACTIONAL_KELLY
+    )
     evaluations: list[tuple[Side, Decimal, Decimal, Decimal, Decimal, float]] = []
     for side in _HAD_SIDES:
         line = lines[side]
@@ -608,20 +717,30 @@ def _decide_match(
                 kelly,
                 line.odds_decimal,
                 _side_probability(prediction, side),
-                _expected_kelly_growth(distribution, line.odds_decimal, kelly),
+                _expected_kelly_growth(
+                    distribution,
+                    line.odds_decimal,
+                    kelly,
+                    fractional_kelly=kelly_multiplier,
+                ),
             )
         )
 
     stake_scale = Decimal("1.00")
-    if strategy_version in (V3_STRATEGY_VERSION, V4_STRATEGY_VERSION):
+    if strategy_version in (V3_STRATEGY_VERSION, V4_STRATEGY_VERSION, V5_STRATEGY_VERSION):
+        is_g4 = strategy_version == V5_STRATEGY_VERSION
+        min_edge_gate = G4_MIN_EDGE if is_g4 else G2_MIN_EDGE
+        max_edge_gate = G4_MAX_CREDIBLE_EDGE if is_g4 else G2_MAX_CREDIBLE_EDGE
+        max_odds_gate = G4_MAX_ODDS if is_g4 else G2_MAX_ODDS
+        min_prob_gate = G4_MIN_WIN_PROBABILITY if is_g4 else G2_MIN_WIN_PROBABILITY
+        min_hist_gate = (
+            G4_MIN_TEAM_EFFECTIVE_MATCHES if is_g4 else G2_MIN_TEAM_EFFECTIVE_MATCHES
+        )
         _, best_raw_ev, best_raw_kelly, best_raw_odds, best_raw_prob, _ = max(
             evaluations,
             key=lambda item: item[1],
         )
-        if (
-            min_effective_matches is not None
-            and min_effective_matches < G2_MIN_TEAM_EFFECTIVE_MATCHES
-        ):
+        if min_effective_matches is not None and min_effective_matches < min_hist_gate:
             return DecisionResult(
                 status=STATUS_NO_BET,
                 prediction=prediction,
@@ -632,16 +751,16 @@ def _decide_match(
                 paper_bet_id=None,
                 reason=(
                     f"insufficient team match history "
-                    f"({min_effective_matches:.1f} < {G2_MIN_TEAM_EFFECTIVE_MATCHES})"
+                    f"({min_effective_matches:.1f} < {min_hist_gate})"
                 ),
             )
         credible = [
             item
             for item in evaluations
-            if G2_MIN_EDGE <= item[1] <= G2_MAX_CREDIBLE_EDGE
+            if min_edge_gate <= item[1] <= max_edge_gate
             and item[2] > 0
-            and item[3] <= G2_MAX_ODDS
-            and item[4] >= G2_MIN_WIN_PROBABILITY
+            and item[3] <= max_odds_gate
+            and item[4] >= min_prob_gate
         ]
         if not credible:
             return DecisionResult(
@@ -653,15 +772,25 @@ def _decide_match(
                 stake=None,
                 paper_bet_id=None,
                 reason=_g2_rejection_reason(
-                    best_raw_ev, best_raw_kelly, best_raw_odds, best_raw_prob
+                    best_raw_ev,
+                    best_raw_kelly,
+                    best_raw_odds,
+                    best_raw_prob,
+                    min_edge=min_edge_gate,
+                    max_credible_edge=max_edge_gate,
+                    max_odds=max_odds_gate,
+                    min_win_probability=min_prob_gate,
+                    strategy_label=strategy_version,
                 ),
             )
-        rank_index = 5 if strategy_version == V4_STRATEGY_VERSION else 1
+        rank_index = (
+            5 if strategy_version in (V4_STRATEGY_VERSION, V5_STRATEGY_VERSION) else 1
+        )
         selected_side, best_ev, best_kelly, selected_odds, _, _ = max(
             credible,
             key=lambda item: item[rank_index],
         )
-        if strategy_version == V4_STRATEGY_VERSION:
+        if strategy_version in (V4_STRATEGY_VERSION, V5_STRATEGY_VERSION):
             if min_effective_matches is not None and min_effective_matches < G3_FULL_SAMPLE_MATCHES:
                 stake_scale *= min_effective_matches / G3_FULL_SAMPLE_MATCHES
             if not has_confirmed_lineups:
@@ -698,7 +827,7 @@ def _decide_match(
     ledger = LedgerService(session, experiment_id=experiment_id)
     available_bankroll = ledger.available_bankroll()
     stake = min(
-        available_bankroll * best_kelly * FRACTIONAL_KELLY * stake_scale,
+        available_bankroll * best_kelly * kelly_multiplier * stake_scale,
         available_bankroll * MAX_STAKE_FRACTION,
     ).quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP)
     if stake < MIN_STAKE:
@@ -768,22 +897,45 @@ def _prediction_count(session: Session, match: Match, prediction: HadPrediction 
 
 
 def _degraded_sources(session: Session, now: datetime) -> tuple[str, ...]:
+    """Return critical betting sources whose latest finished run in lookback failed.
+
+    A transient failure followed by a newer SUCCEEDED run is considered recovered
+    and must not veto all matches for 30 minutes; non-critical auxiliary sources
+    (e.g., fotmob 403 or football-data.org 429) never veto live HKJC HAD bets.
+    """
     cutoff = ensure_utc(now) - _DEGRADED_SOURCE_LOOKBACK
-    sources = session.scalars(
-        select(SourceFetchRun.source_name)
+    rows = session.execute(
+        select(
+            SourceFetchRun.source_name,
+            SourceFetchRun.status,
+            SourceFetchRun.finished_at,
+            SourceFetchRun.error_summary,
+        )
         .where(
-            SourceFetchRun.status == FetchRunStatus.FAILED,
+            SourceFetchRun.source_name.in_(_CRITICAL_BETTING_SOURCES),
             SourceFetchRun.finished_at.is_not(None),
             SourceFetchRun.finished_at >= cutoff,
-            # A single match whose result is not published yet is a data
-            # absence, not a source outage. It must not veto every decision.
-            func.coalesce(SourceFetchRun.error_summary, "").not_ilike(
-                "%not found in matchResults%"
-            ),
         )
-        .distinct()
+        .order_by(SourceFetchRun.finished_at.desc(), SourceFetchRun.id.desc())
     ).all()
-    return tuple(sorted({str(source) for source in sources}))
+    latest_by_source: dict[str, FetchRunStatus] = {}
+    for source_name, status, _finished_at, error_summary in rows:
+        if (
+            status == FetchRunStatus.FAILED
+            and error_summary
+            and "not found in matchResults" in error_summary
+        ):
+            continue
+        source_key = str(source_name)
+        if source_key not in latest_by_source:
+            latest_by_source[source_key] = status
+    return tuple(
+        sorted(
+            source
+            for source, status in latest_by_source.items()
+            if status == FetchRunStatus.FAILED
+        )
+    )
 
 
 def _select_log(session: Session, slot_key: str) -> DecisionLog | None:

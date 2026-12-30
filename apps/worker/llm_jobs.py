@@ -30,7 +30,7 @@ from packages.shared.config import get_settings
 from packages.shared.time import ensure_utc, utc_now
 
 _PROMPT_DIR = Path(__file__).resolve().parents[2] / "prompts" / "llm"
-_ASSISTANT_PROMPT_DIR = _PROMPT_DIR / "research_v4"
+_ASSISTANT_PROMPT_DIR = _PROMPT_DIR / "research_v5"
 # Lock for the whole job timeout: the run row is committed before the agent
 # calls start, but this key prevents duplicate enqueues while a job is still
 # queued behind other matches.

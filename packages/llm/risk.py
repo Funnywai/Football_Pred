@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,19 +29,21 @@ from packages.payoff.returns import ReturnOutcome
 from packages.shared.config import get_settings
 from packages.shared.time import ensure_utc, utc_now
 
-LLM_ASSISTANT_MODEL_VERSION = "llm-assistant-v3"
-LLM_ASSISTANT_STRATEGY_VERSION = "llm-assistant-g2"
-LLM_ASSISTANT_LABEL = "llm-assistant-v3"
+LLM_ASSISTANT_MODEL_VERSION = "llm-assistant-v4"
+LLM_ASSISTANT_STRATEGY_VERSION = "llm-assistant-g3"
+LLM_ASSISTANT_LABEL = "llm-assistant-v4"
 LLM_HIL_LANE = "llm-hil"
-LLM_HIL_MODEL_VERSION = "llm-assistant-hil-v1"
-LLM_HIL_STRATEGY_VERSION = "llm-assistant-hil-g1"
-LLM_HIL_LABEL = "llm-assistant-hil-v1"
+LLM_HIL_MODEL_VERSION = "llm-assistant-hil-v2"
+LLM_HIL_STRATEGY_VERSION = "llm-assistant-hil-g2"
+LLM_HIL_LABEL = "llm-assistant-hil-v2"
 MAX_SINGLE_BET_FRACTION = Decimal("0.02")
-FRACTIONAL_KELLY = Decimal("0.25")
-MIN_EDGE = Decimal("0.03")
+FRACTIONAL_KELLY = Decimal("0.20")
+MIN_EDGE = Decimal("0.015")
 MAX_CREDIBLE_EDGE = Decimal("0.25")
-MAX_ODDS = Decimal("4.00")
-MIN_WIN_PROBABILITY = Decimal("0.28")
+MAX_ODDS = Decimal("5.00")
+MIN_WIN_PROBABILITY = Decimal("0.22")
+HIL_MAX_ODDS = Decimal("4.00")
+HIL_MIN_WIN_PROBABILITY = Decimal("0.28")
 MIN_STAKE = Decimal("1.00")
 _MAX_ODDS_AGE_SECONDS = 600
 _MONEY_QUANTUM = Decimal("0.01")
@@ -79,8 +82,8 @@ def llm_research_experiment(session: Session) -> LedgerExperiment:
         {
             "mode": "assistant_hybrid",
             "roles": 7,
-            "prior": "dc-elo-v4",
-            "evidence": "frozen_player_level_v3",
+            "prior": "dc-elo-v5",
+            "evidence": "frozen_player_level_v5",
         },
         {},
         {},
@@ -128,8 +131,8 @@ def llm_hil_experiment(session: Session) -> LedgerExperiment:
         {
             "mode": "assistant_hybrid_hil",
             "roles": 7,
-            "prior": "market_hil_power_devig",
-            "evidence": "frozen_player_level_v4",
+            "prior": "dc-elo-v5_and_market_hil_blend",
+            "evidence": "frozen_player_level_v5",
         },
         {},
         {},
@@ -143,8 +146,8 @@ def llm_hil_experiment(session: Session) -> LedgerExperiment:
             "line_policy": "main_single_half_goal_only",
             "min_edge": str(MIN_EDGE),
             "max_credible_edge": str(MAX_CREDIBLE_EDGE),
-            "max_odds": str(MAX_ODDS),
-            "min_win_probability": str(MIN_WIN_PROBABILITY),
+            "max_odds": str(HIL_MAX_ODDS),
+            "min_win_probability": str(HIL_MIN_WIN_PROBABILITY),
             "fractional_kelly": str(FRACTIONAL_KELLY),
             "stake_cap": str(MAX_SINGLE_BET_FRACTION),
             "min_stake": str(MIN_STAKE),
@@ -394,6 +397,8 @@ def _size_and_place_bet(
     analysis_run_key: str,
     slot_key: str,
     line_out: str | None = None,
+    max_odds: Decimal = MAX_ODDS,
+    min_win_probability: Decimal = MIN_WIN_PROBABILITY,
 ) -> RiskOutcome:
     ev = selected_prob * odds - Decimal(1)
     if ev < MIN_EDGE:
@@ -410,17 +415,17 @@ def _size_and_place_bet(
             expected_value=ev,
             line=line_out,
         )
-    if odds > MAX_ODDS:
+    if odds > max_odds:
         return RiskOutcome(
             False,
-            f"odds {odds} exceed max odds {MAX_ODDS}",
+            f"odds {odds} exceed max odds {max_odds}",
             expected_value=ev,
             line=line_out,
         )
-    if selected_prob < MIN_WIN_PROBABILITY:
+    if selected_prob < min_win_probability:
         return RiskOutcome(
             False,
-            f"win probability {selected_prob:.4f} below minimum {MIN_WIN_PROBABILITY}",
+            f"win probability {selected_prob:.4f} below minimum {min_win_probability}",
             expected_value=ev,
             line=line_out,
         )
@@ -521,6 +526,100 @@ def _size_and_place_bet(
     )
 
 
+def _expected_binary_kelly_growth(
+    prob: Decimal,
+    odds: Decimal,
+    kelly: Decimal,
+) -> float:
+    frac = float(kelly * FRACTIONAL_KELLY)
+    if frac <= 0.0:
+        return 0.0
+    p = float(prob)
+    ret_win = float(odds) - 1.0
+    if 1.0 + frac * ret_win <= 0.0 or 1.0 - frac <= 0.0:
+        return -1e9
+    return p * math.log1p(frac * ret_win) + (1.0 - p) * math.log1p(-frac)
+
+
+def _select_best_auto_side(
+    *,
+    sides: tuple[str, ...],
+    probabilities: dict[str, Decimal],
+    odds_raw: dict[str, Any],
+    line_status: object,
+    pool_status: object,
+    max_odds: Decimal,
+    min_win_probability: Decimal,
+    line_out: str | None = None,
+) -> tuple[str, Decimal, Decimal] | RiskOutcome:
+    """Scan all valid sides and pick the credible candidate with highest Kelly growth."""
+    credible: list[tuple[float, Decimal, str, Decimal, Decimal]] = []
+    best_raw: tuple[Decimal, Decimal, Decimal, Decimal] | None = None
+    for side_key in sides:
+        if side_key not in probabilities:
+            continue
+        if isinstance(line_status, dict) and line_status.get(side_key) != "AVAILABLE":
+            continue
+        if isinstance(pool_status, dict) and pool_status.get(side_key) != "SELLINGSTARTED":
+            continue
+        odds = _decimal(odds_raw.get(side_key))
+        if odds is None or odds <= Decimal(1):
+            continue
+        prob = Decimal(str(probabilities[side_key]))
+        ev = prob * odds - Decimal(1)
+        dist = {ReturnOutcome.WIN: prob, ReturnOutcome.LOSS: Decimal(1) - prob}
+        kelly = kelly_fraction(dist, odds)
+        if best_raw is None or ev > best_raw[0]:
+            best_raw = (ev, odds, prob, kelly)
+        if (
+            MIN_EDGE <= ev <= MAX_CREDIBLE_EDGE
+            and odds <= max_odds
+            and prob >= min_win_probability
+            and kelly > 0
+        ):
+            growth = _expected_binary_kelly_growth(prob, odds, kelly)
+            credible.append((growth, ev, side_key, odds, prob))
+
+    if credible:
+        _g, _ev, pick_key, pick_odds, pick_prob = max(
+            credible, key=lambda item: (item[0], item[1])
+        )
+        return pick_key, pick_odds, pick_prob
+
+    if best_raw is None:
+        return RiskOutcome(False, "no available valid odds for any side", line=line_out)
+    best_ev, best_odds, best_prob, _best_kelly = best_raw
+    if best_ev < MIN_EDGE:
+        return RiskOutcome(
+            False,
+            f"best EV {best_ev:.4f} below minimum edge {MIN_EDGE}",
+            expected_value=best_ev,
+            line=line_out,
+        )
+    if best_ev > MAX_CREDIBLE_EDGE:
+        return RiskOutcome(
+            False,
+            f"best EV {best_ev:.4f} exceeds max credible edge {MAX_CREDIBLE_EDGE}",
+            expected_value=best_ev,
+            line=line_out,
+        )
+    if best_odds > max_odds:
+        return RiskOutcome(
+            False,
+            f"best side odds {best_odds} exceed max odds {max_odds}",
+            expected_value=best_ev,
+            line=line_out,
+        )
+    if best_prob < min_win_probability:
+        return RiskOutcome(
+            False,
+            f"best side win probability {best_prob:.4f} below minimum {min_win_probability}",
+            expected_value=best_ev,
+            line=line_out,
+        )
+    return RiskOutcome(False, "no side satisfies LLM risk gates", expected_value=best_ev, line=line_out)
+
+
 def apply_research_risk(
     session: Session,
     *,
@@ -531,7 +630,7 @@ def apply_research_risk(
 ) -> RiskOutcome:
     if decision.abstain:
         return RiskOutcome(False, "main agent abstained")
-    if decision.recommended_side not in _HAD_SIDES:
+    if decision.recommended_side not in (*_HAD_SIDES, "auto"):
         return RiskOutcome(False, "invalid recommended side")
     if ensure_utc(match.kickoff_at) <= utc_now():
         return RiskOutcome(False, "match already kicked off")
@@ -546,18 +645,35 @@ def apply_research_risk(
     odds_raw = market.get("odds")
     if not isinstance(odds_raw, dict):
         return RiskOutcome(False, "odds missing")
-    odds = _decimal(odds_raw.get(decision.recommended_side))
-    if odds is None or odds <= Decimal(1):
-        return RiskOutcome(False, "selected odds are invalid")
     line_status = market.get("line_status")
     pool_status = market.get("pool_status")
-    if isinstance(line_status, dict) and line_status.get(decision.recommended_side) != "AVAILABLE":
-        return RiskOutcome(False, "selected line is not available")
-    if isinstance(pool_status, dict) and pool_status.get(decision.recommended_side) != "SELLINGSTARTED":
-        return RiskOutcome(False, "selected pool is not selling")
     snapshot_raw = market.get("snapshot_id")
     if not snapshot_raw:
         return RiskOutcome(False, "odds snapshot missing")
+
+    if decision.recommended_side == "auto":
+        selected = _select_best_auto_side(
+            sides=("H", "D", "A"),
+            probabilities={k: Decimal(str(v)) for k, v in decision.probabilities.items()},
+            odds_raw=odds_raw,
+            line_status=line_status,
+            pool_status=pool_status,
+            max_odds=MAX_ODDS,
+            min_win_probability=MIN_WIN_PROBABILITY,
+        )
+        if isinstance(selected, RiskOutcome):
+            return selected
+        selection_key, odds, selected_prob = selected
+    else:
+        selection_key = decision.recommended_side
+        odds = _decimal(odds_raw.get(selection_key))
+        if odds is None or odds <= Decimal(1):
+            return RiskOutcome(False, "selected odds are invalid")
+        if isinstance(line_status, dict) and line_status.get(selection_key) != "AVAILABLE":
+            return RiskOutcome(False, "selected line is not available")
+        if isinstance(pool_status, dict) and pool_status.get(selection_key) != "SELLINGSTARTED":
+            return RiskOutcome(False, "selected pool is not selling")
+        selected_prob = Decimal(str(decision.probabilities[selection_key]))
 
     experiment = llm_research_experiment(session)
     return _size_and_place_bet(
@@ -567,14 +683,16 @@ def apply_research_risk(
         packet=packet,
         market_type=MarketType.HAD,
         line_key="0.0",
-        selection_key=decision.recommended_side,
-        selection=_HAD_SIDES[decision.recommended_side],
+        selection_key=selection_key,
+        selection=_HAD_SIDES[selection_key],
         odds=odds,
-        selected_prob=Decimal(str(decision.probabilities[decision.recommended_side])),
+        selected_prob=selected_prob,
         recommended_stake_pct=decision.recommended_stake_pct,
         snapshot_raw=snapshot_raw,
         analysis_run_key=f"{LLM_ASSISTANT_MODEL_VERSION}:{match.id}:{stage}",
         slot_key=f"llm-assistant:{experiment.id}:{match.id}:{stage}",
+        max_odds=MAX_ODDS,
+        min_win_probability=MIN_WIN_PROBABILITY,
     )
 
 
@@ -589,10 +707,8 @@ def apply_hil_research_risk(
     """Validate and size an isolated llm-hil Over/Under paper bet on main .5 lines."""
     if hil is None or hil.abstain:
         return RiskOutcome(False, "main agent abstained on HIL")
-    if hil.recommended_side not in _HIL_SIDES or hil.probabilities is None:
+    if hil.recommended_side not in (*_HIL_SIDES, "auto") or hil.probabilities is None:
         return RiskOutcome(False, "invalid HIL recommended side")
-    if hil.recommended_side not in hil.probabilities:
-        return RiskOutcome(False, "missing HIL selection probability")
     if ensure_utc(match.kickoff_at) <= utc_now():
         return RiskOutcome(False, "match already kicked off")
 
@@ -622,18 +738,38 @@ def apply_hil_research_risk(
     odds_raw = hil_market.get("odds")
     if not isinstance(odds_raw, dict):
         return RiskOutcome(False, "HIL odds missing", line=hil_line)
-    odds = _decimal(odds_raw.get(hil.recommended_side))
-    if odds is None or odds <= Decimal(1):
-        return RiskOutcome(False, "selected HIL odds are invalid", line=hil_line)
     line_status = hil_market.get("line_status")
     pool_status = hil_market.get("pool_status")
-    if isinstance(line_status, dict) and line_status.get(hil.recommended_side) != "AVAILABLE":
-        return RiskOutcome(False, "selected HIL line is not available", line=hil_line)
-    if isinstance(pool_status, dict) and pool_status.get(hil.recommended_side) != "SELLINGSTARTED":
-        return RiskOutcome(False, "selected HIL pool is not selling", line=hil_line)
     snapshot_raw = hil_market.get("snapshot_id")
     if not snapshot_raw:
         return RiskOutcome(False, "HIL odds snapshot missing", line=hil_line)
+
+    if hil.recommended_side == "auto":
+        selected = _select_best_auto_side(
+            sides=("H", "L"),
+            probabilities={k: Decimal(str(v)) for k, v in hil.probabilities.items()},
+            odds_raw=odds_raw,
+            line_status=line_status,
+            pool_status=pool_status,
+            max_odds=HIL_MAX_ODDS,
+            min_win_probability=HIL_MIN_WIN_PROBABILITY,
+            line_out=hil_line,
+        )
+        if isinstance(selected, RiskOutcome):
+            return selected
+        selection_key, odds, selected_prob = selected
+    else:
+        selection_key = hil.recommended_side
+        if selection_key not in hil.probabilities:
+            return RiskOutcome(False, "missing HIL selection probability", line=hil_line)
+        odds = _decimal(odds_raw.get(selection_key))
+        if odds is None or odds <= Decimal(1):
+            return RiskOutcome(False, "selected HIL odds are invalid", line=hil_line)
+        if isinstance(line_status, dict) and line_status.get(selection_key) != "AVAILABLE":
+            return RiskOutcome(False, "selected HIL line is not available", line=hil_line)
+        if isinstance(pool_status, dict) and pool_status.get(selection_key) != "SELLINGSTARTED":
+            return RiskOutcome(False, "selected HIL pool is not selling", line=hil_line)
+        selected_prob = Decimal(str(hil.probabilities[selection_key]))
 
     experiment = llm_hil_experiment(session)
     return _size_and_place_bet(
@@ -643,15 +779,17 @@ def apply_hil_research_risk(
         packet=packet,
         market_type=MarketType.HIL,
         line_key=hil_line,
-        selection_key=hil.recommended_side,
-        selection=_HIL_SIDES[hil.recommended_side],
+        selection_key=selection_key,
+        selection=_HIL_SIDES[selection_key],
         odds=odds,
-        selected_prob=Decimal(str(hil.probabilities[hil.recommended_side])),
+        selected_prob=selected_prob,
         recommended_stake_pct=hil.recommended_stake_pct,
         snapshot_raw=snapshot_raw,
         analysis_run_key=f"{LLM_HIL_MODEL_VERSION}:{match.id}:{stage}",
         slot_key=f"llm-assistant-hil:{experiment.id}:{match.id}:{stage}",
         line_out=hil_line,
+        max_odds=HIL_MAX_ODDS,
+        min_win_probability=HIL_MIN_WIN_PROBABILITY,
     )
 
 

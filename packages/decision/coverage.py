@@ -190,8 +190,11 @@ def _should_rerun_skipped(
     snapshot: OddsSnapshot | None,
     now: datetime,
 ) -> bool:
-    if log.status != _STATUS_SKIPPED or log.snapshot_id is not None:
+    if log.status != _STATUS_SKIPPED or snapshot is None:
         return False
-    if snapshot is None:
+    # Only re-evaluate snapshot-backed skips caused by transient source outages.
+    if log.snapshot_id is not None and not (log.reason or "").startswith(
+        "quality gate veto: source_degraded:"
+    ):
         return False
     return now - ensure_utc(log.decision_at) > _SKIPPED_RERUN_CUTOFF

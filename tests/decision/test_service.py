@@ -846,3 +846,176 @@ def test_decide_match_v4_g3_ranks_kelly_and_scales_unconfirmed_lineup(
     assert res2.status == "bet"
     assert res2.stake is not None
     assert res2.stake > res1.stake
+
+
+def test_recovered_hkjc_and_non_critical_sources_do_not_degrade_decision(
+    session: Session, fixed_prediction
+) -> None:
+    match, snapshot = _seed(session)
+    # 1. Transient HKJC failure followed by a newer SUCCEEDED HKJC run -> recovered.
+    session.add_all(
+        [
+            SourceFetchRun(
+                run_id="hkjc-failed",
+                source_name="hkjc",
+                started_at=NOW - timedelta(minutes=10),
+                finished_at=NOW - timedelta(minutes=10),
+                status=FetchRunStatus.FAILED,
+                params={},
+                error_summary="timeout",
+            ),
+            SourceFetchRun(
+                run_id="hkjc-recovered",
+                source_name="hkjc",
+                started_at=NOW - timedelta(minutes=2),
+                finished_at=NOW - timedelta(minutes=2),
+                status=FetchRunStatus.SUCCEEDED,
+                params={},
+            ),
+            # 2. Non-critical enrichment failures must not veto live HKJC HAD decisions.
+            SourceFetchRun(
+                run_id="fotmob-403",
+                source_name="fotmob",
+                started_at=NOW - timedelta(minutes=1),
+                finished_at=NOW - timedelta(minutes=1),
+                status=FetchRunStatus.FAILED,
+                params={},
+                error_summary="403 TURNSTILE_REQUIRED",
+            ),
+            SourceFetchRun(
+                run_id="fd-429",
+                source_name="football-data.org",
+                started_at=NOW - timedelta(minutes=1),
+                finished_at=NOW - timedelta(minutes=1),
+                status=FetchRunStatus.FAILED,
+                params={},
+                error_summary="429 rate limit",
+            ),
+        ]
+    )
+    session.flush()
+
+    result = decide_match(session, match, snapshot, now=NOW)
+
+    assert result.status == "bet"
+    assert "source_degraded" not in result.reason
+
+
+def test_dc_elo_v5_g4_unblocks_ucl_history_and_mid_odds_value(
+    session: Session, monkeypatch
+) -> None:
+    experiment = create_next_experiment(
+        session,
+        label="dc-elo-v5-g4",
+        model_version="dc-elo-v5",
+        strategy_version="g4",
+        lane="deterministic",
+    )
+    match, snapshot = _seed(
+        session,
+        odds={Side.H: "1.65", Side.D: "4.50", Side.A: "5.20"},
+    )
+    _seed_finished_history(
+        session,
+        match.competition_id,
+        match.home_team_id,
+        match.away_team_id,
+        games_per_team=4,
+    )
+
+    # Simulate a UCL team with 4.2 effective matches and a Draw at 4.50 (p=0.24 -> EV=+8%,
+    # which g3 blocks on all 3 gates: n<5.0, odds>4.00, p<0.28, while g4 accepts with scaled 0.20x Kelly).
+    fake_v5_pred = SimpleNamespace(
+        prediction=HadPrediction(
+            p_home=D("0.58"),
+            p_draw=D("0.24"),
+            p_away=D("0.18"),
+            score_distribution=MappingProxyType(
+                {
+                    (1, 0): D("0.58"),
+                    (0, 0): D("0.24"),
+                    (0, 1): D("0.18"),
+                }
+            ),
+            tail_mass=D("0"),
+            score_grid_max=1,
+            tail_handling="dc_elo_power_logpool",
+            model_version="dc-elo-v5",
+        ),
+        min_effective_matches=D("4.2"),
+        stat_weight=D("0.22"),
+        pure_probabilities=MappingProxyType(
+            {Side.H: D("0.58"), Side.D: D("0.24"), Side.A: D("0.18")}
+        ),
+        market_probabilities=None,
+    )
+    monkeypatch.setattr(
+        "packages.decision.service.predict_dc_elo_v5_had",
+        lambda *_args, **_kwargs: fake_v5_pred,
+    )
+
+    result = decide_match(session, match, snapshot, now=NOW)
+
+    assert result.status == "bet"
+    assert result.selected_side is Side.D
+    assert result.prediction is not None
+    assert result.prediction.model_version == "dc-elo-v5"
+    bet = session.execute(select(PaperBet)).scalar_one()
+    assert bet.experiment_id == experiment.id
+    assert bet.decision_slot_key == f"g4:{experiment.id}:{match.id}:T-30m"
+    assert bet.odds_decimal == D("4.5000")
+
+
+def test_g4_accepts_two_percent_edge_and_rejects_under_three_effective_matches(
+    session: Session, monkeypatch
+) -> None:
+    create_next_experiment(
+        session,
+        label="dc-elo-v5-g4",
+        model_version="dc-elo-v5",
+        strategy_version="g4",
+        lane="deterministic",
+    )
+    match, snapshot = _seed(
+        session,
+        odds={Side.H: "2.05", Side.D: "3.40", Side.A: "3.80"},
+    )
+    # 0.50 * 2.05 - 1 = +2.5% EV (>= 2.0% g4 threshold, < 3.0% g3 threshold)
+    fake_low_hist = SimpleNamespace(
+        prediction=HadPrediction(
+            p_home=D("0.50"),
+            p_draw=D("0.26"),
+            p_away=D("0.24"),
+            score_distribution=MappingProxyType(
+                {(1, 0): D("0.50"), (0, 0): D("0.26"), (0, 1): D("0.24")}
+            ),
+            tail_mass=D("0"),
+            score_grid_max=1,
+            tail_handling="dc_elo_power_logpool",
+            model_version="dc-elo-v5",
+        ),
+        min_effective_matches=D("2.5"),
+        stat_weight=D("0.15"),
+        pure_probabilities=MappingProxyType(
+            {Side.H: D("0.50"), Side.D: D("0.26"), Side.A: D("0.24")}
+        ),
+        market_probabilities=None,
+    )
+    monkeypatch.setattr(
+        "packages.decision.service.predict_dc_elo_v5_had",
+        lambda *_args, **_kwargs: fake_low_hist,
+    )
+
+    blocked = decide_match(session, match, snapshot, now=NOW)
+    assert blocked.status == "no_bet"
+    assert "insufficient team match history" in blocked.reason
+
+    fake_ok_hist = SimpleNamespace(**{**fake_low_hist.__dict__, "min_effective_matches": D("6.0")})
+    monkeypatch.setattr(
+        "packages.decision.service.predict_dc_elo_v5_had",
+        lambda *_args, **_kwargs: fake_ok_hist,
+    )
+
+    accepted = decide_match(session, match, snapshot, now=NOW)
+    assert accepted.status == "bet"
+    assert accepted.selected_side is Side.H

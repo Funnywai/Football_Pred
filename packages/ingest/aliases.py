@@ -140,6 +140,7 @@ TEAM_ALIASES: dict[str, str] = {
     "Levante UD": "levante",
     "Real Oviedo": "real-oviedo",
     "RB Leipzig": "rb-leipzig",
+    "RasenBallsport Leipzig": "rb-leipzig",
     "Bayer Leverkusen": "bayer-leverkusen",
     "Bayer 04 Leverkusen": "bayer-leverkusen",
     "Eintracht Frankfurt": "eintracht-frankfurt",

@@ -480,3 +480,28 @@ def test_reconciliation_covers_non_epl_and_ignores_llm_slot(
     assert summary.errors == 0
     logs = session.scalars(select(DecisionLog).where(DecisionLog.match_id == match.id)).all()
     assert len(logs) == 2
+
+
+def test_reconciliation_reruns_recovered_source_degraded_skip(
+    session: Session, fixed_prediction
+):
+    match, snapshot = _seed(session, kickoff_at=NOW + timedelta(minutes=20))
+    session.add(
+        DecisionLog(
+            match_id=match.id,
+            decision_slot_key=f"g1:{match.id}:T-30m",
+            snapshot_id=snapshot.id,
+            decision_at=NOW - timedelta(minutes=6),
+            status="skipped",
+            reason="quality gate veto: source_degraded:hkjc",
+            prediction_count=0,
+        )
+    )
+    session.flush()
+
+    summary = run_decision_reconciliation(session, now=NOW)
+
+    assert summary.reconciled == 1
+    log = session.execute(select(DecisionLog)).scalar_one()
+    assert log.status == "bet"
+    assert log.snapshot_id == snapshot.id

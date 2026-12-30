@@ -1882,3 +1882,25 @@ def test_check_lineup_handles_fotmob_403_without_crashing(session):
     )
     assert status == "unavailable"
     assert "lineup_unconfirmed" in match.coverage_flags
+
+
+def test_match_trigger_t3h_collects_evidence_before_t30m(monkeypatch):
+    engine, factory = _worker_runtime(monkeypatch, hkjc=_FakeHkjc())
+    match_id = _seed_t30_match(
+        factory,
+        source_match_ids={"hkjc": "50079081"},
+    )
+    called: list[str] = []
+
+    def _fake_collect(session, match, adapters, settings):
+        called.append(str(match.id))
+        return {"news": "present", "standings": "present"}
+
+    monkeypatch.setattr("apps.worker.jobs.collect_match_evidence", _fake_collect)
+
+    result = run_match_trigger(match_id, "T-3h")
+
+    assert result["status"] == "ingested"
+    assert called == [match_id]
+    assert result["evidence"] == {"news": "present", "standings": "present"}
+    engine.dispose()

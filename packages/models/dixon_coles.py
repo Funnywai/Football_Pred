@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from packages.db.models import EvidenceRecord, Match, Team
 from packages.domain.enums import MarketType, MatchStatus, Side
+from packages.ingest.aliases import canonical_team_slug
 from packages.models.poisson import TAIL_MASS_TOLERANCE, HadPrediction
 from packages.payoff.returns import ReturnOutcome, settle_return
 from packages.shared.time import ensure_utc
@@ -22,8 +23,11 @@ V3_MODEL_VERSION = "dc-elo-v3"
 V3_PURE_MODEL_VERSION = "dc-elo-v3-pure"
 V4_MODEL_VERSION = "dc-elo-v4"
 V4_PURE_MODEL_VERSION = "dc-elo-v4-pure"
+V5_MODEL_VERSION = "dc-elo-v5"
+V5_PURE_MODEL_VERSION = "dc-elo-v5-pure"
 DEFAULT_HALF_LIFE_DAYS = 180.0
 DEFAULT_L2_PENALTY = 0.25
+V5_L2_PENALTY = 2.5
 DEFAULT_COMP_L2_PENALTY = 15.0
 DEFAULT_RHO = -0.06
 DEFAULT_ELO_INITIAL = 1500.0
@@ -31,10 +35,14 @@ DEFAULT_ELO_K = 20.0
 DEFAULT_ELO_HOME_ADVANTAGE = 60.0
 DEFAULT_SEASONAL_ELO_REVERSION = 0.25
 DEFAULT_K_ELO = 0.15
+V5_K_ELO = 0.05
 DEFAULT_K_REST = 0.015
 DEFAULT_XG_WEIGHT = 0.30
 DEFAULT_MAX_STAT_WEIGHT = 0.50
+V5_MAX_STAT_WEIGHT = 0.55
 DEFAULT_STAT_PRIOR_MATCHES = 8.0
+V5_STAT_PRIOR_MATCHES = 6.0
+V5_SECONDARY_MARKET_WEIGHT = 0.65
 DEFAULT_MAX_GOALS = 10
 
 _HAD_SIDES: tuple[Side, Side, Side] = (Side.H, Side.D, Side.A)
@@ -158,6 +166,80 @@ def power_devig(odds: Mapping[Side, Decimal]) -> dict[Side, Decimal] | None:
     if normalized is None:
         return None
     return {side: prob for side, prob in zip(_HAD_SIDES, normalized, strict=True)}
+
+
+def _extract_valid_had_invs(odds: Mapping[Side, Decimal]) -> list[float] | None:
+    if set(odds) != set(_HAD_SIDES):
+        return None
+    invs: list[float] = []
+    for side in _HAD_SIDES:
+        value = odds[side]
+        if not value.is_finite() or value <= Decimal(1):
+            return None
+        invs.append(1.0 / float(value))
+    return invs
+
+
+def _normalize_float_had(values: Sequence[float]) -> dict[Side, Decimal] | None:
+    decimal_probs = [Decimal(str(max(1e-12, p))) for p in values]
+    total = sum(decimal_probs, _ZERO)
+    if not total.is_finite() or total <= _ZERO:
+        return None
+    normalized = [prob / total for prob in decimal_probs]
+    if abs(sum(normalized, _ZERO) - Decimal(1)) > _PROBABILITY_TOLERANCE:
+        return None
+    return {side: prob for side, prob in zip(_HAD_SIDES, normalized, strict=True)}
+
+
+def _shin_devig_floats(invs: Sequence[float]) -> list[float]:
+    total = sum(invs)
+    if total <= 1.0:
+        return [x / total for x in invs]
+
+    def probs_for(z: float) -> list[float]:
+        denom = 2.0 * (1.0 - z)
+        return [
+            (math.sqrt(max(0.0, z * z + 4.0 * (1.0 - z) * (inv * inv) / total)) - z) / denom
+            for inv in invs
+        ]
+
+    lo, hi = 0.0, 0.5
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if sum(probs_for(mid)) > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    solved = probs_for(0.5 * (lo + hi))
+    norm = sum(solved)
+    return [p / norm for p in solved]
+
+
+def shin_devig(odds: Mapping[Side, Decimal]) -> dict[Side, Decimal] | None:
+    """Compute Shin (1993) margin-removed HAD probabilities."""
+    invs = _extract_valid_had_invs(odds)
+    if invs is None:
+        return None
+    return _normalize_float_had(_shin_devig_floats(invs))
+
+
+def adaptive_devig(odds: Mapping[Side, Decimal]) -> dict[Side, Decimal] | None:
+    """Compute overround-aware de-vigged HAD probabilities.
+
+    At low bookmaker margins (<= 6%), matches Shin's method closely; at high
+    monopoly overrounds (e.g., HKJC ~13%), blends smoothly toward proportional
+    removal to avoid over-sharpening favorites and suppressing underdogs.
+    """
+    invs = _extract_valid_had_invs(odds)
+    if invs is None:
+        return None
+    total = sum(invs)
+    overround = total - 1.0
+    p_shin = _shin_devig_floats(invs)
+    p_prop = [x / total for x in invs]
+    alpha = min(1.0, max(0.0, (overround - 0.06) / 0.06)) * 0.65
+    blended = [(1.0 - alpha) * s + alpha * p for s, p in zip(p_shin, p_prop, strict=True)]
+    return _normalize_float_had(blended)
 
 
 def power_devig_two_way(
@@ -627,6 +709,66 @@ def fit_dc_glm_v4_ratings(
     )
 
 
+def fit_dc_glm_v5_observations(
+    observations: Sequence[DcMatchObservation],
+    *,
+    as_of: datetime,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+    l2_penalty: float = V5_L2_PENALTY,
+    comp_l2_penalty: float = DEFAULT_COMP_L2_PENALTY,
+    elo_k: float = DEFAULT_ELO_K,
+    elo_home_advantage: float = DEFAULT_ELO_HOME_ADVANTAGE,
+    elo_initial: float = DEFAULT_ELO_INITIAL,
+    seasonal_reversion: float = DEFAULT_SEASONAL_ELO_REVERSION,
+    iterations: int = 25,
+) -> DcGlmRatings:
+    """Fit regularized competition-aware DcGlmRatings (v5) from in-memory observations."""
+    return fit_dc_glm_observations(
+        observations,
+        as_of=as_of,
+        half_life_days=half_life_days,
+        l2_penalty=l2_penalty,
+        comp_l2_penalty=comp_l2_penalty,
+        elo_k=elo_k,
+        elo_home_advantage=elo_home_advantage,
+        elo_initial=elo_initial,
+        seasonal_reversion=seasonal_reversion,
+        fit_competition_offsets=True,
+        model_version=V5_MODEL_VERSION,
+        iterations=iterations,
+    )
+
+
+def fit_dc_glm_v5_ratings(
+    session: Session,
+    *,
+    as_of: datetime,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+    l2_penalty: float = V5_L2_PENALTY,
+    comp_l2_penalty: float = DEFAULT_COMP_L2_PENALTY,
+    elo_k: float = DEFAULT_ELO_K,
+    elo_home_advantage: float = DEFAULT_ELO_HOME_ADVANTAGE,
+    elo_initial: float = DEFAULT_ELO_INITIAL,
+    seasonal_reversion: float = DEFAULT_SEASONAL_ELO_REVERSION,
+    iterations: int = 25,
+) -> DcGlmRatings:
+    """Fit regularized competition-aware DcGlmRatings (v5) with stronger small-sample L2."""
+    return fit_dc_glm_ratings(
+        session,
+        as_of=as_of,
+        half_life_days=half_life_days,
+        l2_penalty=l2_penalty,
+        comp_l2_penalty=comp_l2_penalty,
+        elo_k=elo_k,
+        elo_home_advantage=elo_home_advantage,
+        elo_initial=elo_initial,
+        seasonal_reversion=seasonal_reversion,
+        fit_competition_offsets=True,
+        model_version=V5_MODEL_VERSION,
+        iterations=iterations,
+    )
+
+
 def _poisson_pmf(goal_rate: float, max_goals: int) -> list[float]:
     pmf = [0.0] * (max_goals + 1)
     probability = math.exp(-goal_rate)
@@ -667,6 +809,21 @@ def _outcome(score: tuple[int, int]) -> Side:
 def _team_matches_name(candidate: str, team: Team | None) -> bool:
     if team is None or not candidate:
         return False
+    try:
+        cand_slug = canonical_team_slug(candidate)
+    except ValueError:
+        cand_slug = None
+    if cand_slug is not None:
+        if team.slug and cand_slug == team.slug:
+            return True
+        for label in (team.name, team.short_name):
+            if not label:
+                continue
+            try:
+                if canonical_team_slug(label) == cand_slug:
+                    return True
+            except ValueError:
+                continue
     lowered = candidate.strip().lower()
     for label in (team.name, team.short_name):
         if not label:
@@ -724,40 +881,80 @@ def extract_team_xg_rates(
     return rates
 
 
-def _hdc_win_weight(score: tuple[int, int], line: str) -> float:
-    outcome = settle_return(MarketType.HDC, Side.H, line, score, Decimal("2.00"))
+def _market_win_loss_shares(
+    market: MarketType,
+    line: str,
+    score: tuple[int, int],
+) -> tuple[float, float]:
+    """Return (win_share, loss_share) for Side.H on a 2-way HDC/HIL market.
+
+    Push mass is ``1 - win_share - loss_share`` and must remain neutral in
+    fair-pricing equations rather than being folded into losses.
+    """
+    outcome = settle_return(market, Side.H, line, score, Decimal("2.00"))
     if outcome is ReturnOutcome.WIN:
-        return 1.0
+        return 1.0, 0.0
     if outcome is ReturnOutcome.HALF_WIN_HALF_PUSH:
-        return 0.5
-    return 0.0
+        return 0.5, 0.0
+    if outcome is ReturnOutcome.HALF_LOSE_HALF_PUSH:
+        return 0.0, 0.5
+    if outcome is ReturnOutcome.LOSS:
+        return 0.0, 1.0
+    return 0.0, 0.0
 
 
-def _hil_over_weight(score: tuple[int, int], line: str) -> float:
-    outcome = settle_return(MarketType.HIL, Side.H, line, score, Decimal("2.00"))
-    if outcome is ReturnOutcome.WIN:
-        return 1.0
-    if outcome is ReturnOutcome.HALF_WIN_HALF_PUSH:
-        return 0.5
-    return 0.0
-
-
-def _ipf_reweight(
+def _ipf_tilt_market(
     grid: dict[tuple[int, int], float],
-    weight_fn,
+    market: MarketType,
+    line: str,
     target_prob: float,
 ) -> None:
-    pos_mass = sum(prob * weight_fn(score) for score, prob in grid.items())
-    neg_mass = sum(prob * (1.0 - weight_fn(score)) for score, prob in grid.items())
-    if pos_mass <= 1e-9 or neg_mass <= 1e-9:
+    """Minimum-KL exponential-tilt projection matching 2-way fair pricing.
+
+    Finds scalar ``theta`` so ``E_tilted[(1 - p) * win_share - p * loss_share] = 0``,
+    which preserves PUSH scorelines without distortion and satisfies exact zero-EV
+    pricing for whole-goal, half-goal, and split quarter-goal Asian/O-U lines.
+    """
+    coeffs: dict[tuple[int, int], float] = {}
+    has_pos = False
+    has_neg = False
+    for score in grid:
+        w, loss = _market_win_loss_shares(market, line, score)
+        c = (1.0 - target_prob) * w - target_prob * loss
+        coeffs[score] = c
+        if c > 1e-12:
+            has_pos = True
+        elif c < -1e-12:
+            has_neg = True
+    if not has_pos or not has_neg:
         return
-    # Exact scaling ratio matches (pos)/(pos+neg) == target_prob
-    ratio_pos = min(3.0, max(0.33, target_prob / pos_mass))
-    ratio_neg = min(3.0, max(0.33, (1.0 - target_prob) / neg_mass))
+
+    def moment(theta: float) -> float:
+        num = 0.0
+        den = 0.0
+        for score, p0 in grid.items():
+            val = p0 * math.exp(theta * coeffs[score])
+            num += val * coeffs[score]
+            den += val
+        return num / den if den > 1e-15 else 0.0
+
+    lo, hi = -4.0, 4.0
+    if moment(lo) >= 0.0:
+        theta = lo
+    elif moment(hi) <= 0.0:
+        theta = hi
+    else:
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            if moment(mid) < 0.0:
+                lo = mid
+            else:
+                hi = mid
+        theta = 0.5 * (lo + hi)
+
     total = 0.0
-    for score, prob in grid.items():
-        w = weight_fn(score)
-        updated = prob * (w * ratio_pos + (1.0 - w) * ratio_neg)
+    for score, prob in list(grid.items()):
+        updated = prob * math.exp(theta * coeffs[score])
         grid[score] = updated
         total += updated
     if total > 1e-12:
@@ -772,9 +969,9 @@ def secondary_market_had_probs(
     hdc_odds: tuple[Decimal, Decimal] | None = None,
     hil_line: str | None = None,
     hil_odds: tuple[Decimal, Decimal] | None = None,
-    iterations: int = 6,
+    iterations: int = 8,
 ) -> dict[Side, Decimal] | None:
-    """Calibrate score distribution against low-vig HDC/HIL market odds via IPF."""
+    """Calibrate score distribution against low-vig HDC/HIL market odds via exact I-projection."""
     p_hdc: float | None = None
     p_hil: float | None = None
     if hdc_line and hdc_odds is not None:
@@ -797,9 +994,9 @@ def secondary_market_had_probs(
 
     for _ in range(iterations):
         if p_hdc is not None and hdc_line:
-            _ipf_reweight(grid, lambda s, line=hdc_line: _hdc_win_weight(s, line), p_hdc)
+            _ipf_tilt_market(grid, MarketType.HDC, hdc_line, p_hdc)
         if p_hil is not None and hil_line:
-            _ipf_reweight(grid, lambda s, line=hil_line: _hil_over_weight(s, line), p_hil)
+            _ipf_tilt_market(grid, MarketType.HIL, hil_line, p_hil)
 
     probs = {
         side: Decimal(str(max(1e-9, sum(v for s, v in grid.items() if _outcome(s) is side))))
@@ -807,6 +1004,28 @@ def secondary_market_had_probs(
     }
     prob_sum = sum(probs.values(), _ZERO)
     return {side: val / prob_sum for side, val in probs.items()}
+
+
+def predict_hil_from_score_distribution(
+    score_distribution: Mapping[tuple[int, int], Decimal],
+    hil_line: str,
+) -> tuple[Decimal, Decimal] | None:
+    """Derive fair (p_over, p_under) probabilities from a score grid for a HIL line."""
+    if not hil_line or not score_distribution:
+        return None
+    win_mass = 0.0
+    loss_mass = 0.0
+    for score, prob in score_distribution.items():
+        w, loss = _market_win_loss_shares(MarketType.HIL, hil_line, score)
+        p_val = float(prob)
+        win_mass += p_val * w
+        loss_mass += p_val * loss
+    settled = win_mass + loss_mass
+    if settled <= 1e-12:
+        return None
+    p_over = Decimal(str(win_mass / settled))
+    p_under = Decimal(1) - p_over
+    return p_over, p_under
 
 
 def predict_dc_elo_had(
@@ -831,6 +1050,8 @@ def predict_dc_elo_had(
     elo_initial: float = DEFAULT_ELO_INITIAL,
     max_stat_weight: float = DEFAULT_MAX_STAT_WEIGHT,
     stat_prior_matches: float = DEFAULT_STAT_PRIOR_MATCHES,
+    devig_method: str = "power",
+    secondary_market_weight: float = 0.45,
     max_goals: int = DEFAULT_MAX_GOALS,
     model_version: str = V3_MODEL_VERSION,
 ) -> DcEloPrediction:
@@ -925,9 +1146,14 @@ def predict_dc_elo_had(
     min_n_dec = Decimal(str(round(min_n, 6)))
 
     if odds is not None and max_stat_weight < 1.0:
-        q_had = power_devig(odds)
+        if devig_method == "adaptive":
+            q_had = adaptive_devig(odds)
+        elif devig_method == "shin":
+            q_had = shin_devig(odds)
+        else:
+            q_had = power_devig(odds)
         if q_had is None:
-            raise ValueError("invalid HAD odds for power devig")
+            raise ValueError(f"invalid HAD odds for {devig_method} devig")
         if secondary_probs is None and (hdc_odds is not None or hil_odds is not None):
             secondary_probs = secondary_market_had_probs(
                 distribution,
@@ -937,11 +1163,13 @@ def predict_dc_elo_had(
                 hil_odds=hil_odds,
             )
         if secondary_probs is not None:
+            w_sec = max(0.0, min(1.0, secondary_market_weight))
+            w_had = 1.0 - w_sec
             raw_mkt = {
                 side: Decimal(
                     str(
-                        (max(_MIN_PROB, float(q_had[side])) ** 0.55)
-                        * (max(_MIN_PROB, float(secondary_probs[side])) ** 0.45)
+                        (max(_MIN_PROB, float(q_had[side])) ** w_had)
+                        * (max(_MIN_PROB, float(secondary_probs[side])) ** w_sec)
                     )
                 )
                 for side in _HAD_SIDES
@@ -1019,4 +1247,53 @@ def predict_dc_elo_had(
         stat_weight=Decimal("1.0"),
         pure_probabilities=MappingProxyType(pure_probs),
         market_probabilities=None,
+    )
+
+
+def predict_dc_elo_v5_had(
+    ratings: DcGlmRatings,
+    home_team_id: uuid.UUID,
+    away_team_id: uuid.UUID,
+    *,
+    odds: Mapping[Side, Decimal] | None = None,
+    competition_id: uuid.UUID | None = None,
+    kickoff_at: datetime | None = None,
+    xg_stats: Mapping[uuid.UUID, tuple[float, float, float]] | None = None,
+    secondary_probs: Mapping[Side, Decimal] | None = None,
+    hdc_line: str | None = None,
+    hdc_odds: tuple[Decimal, Decimal] | None = None,
+    hil_line: str | None = None,
+    hil_odds: tuple[Decimal, Decimal] | None = None,
+    pure: bool = False,
+) -> DcEloPrediction:
+    """Predict HAD distribution with v5 calibration fixes.
+
+    Uses stronger small-sample L2 (from ``fit_dc_glm_v5_ratings``), removes
+    double-counted Elo home advantage (``elo_home_advantage=0.0``), moderates
+    Elo lambda tilt (``k_elo=0.05``), applies overround-aware ``adaptive_devig``,
+    and anchors market priors primarily on low-vig exact-IPF HDC/HIL lines.
+    """
+    return predict_dc_elo_had(
+        ratings,
+        home_team_id,
+        away_team_id,
+        odds=None if pure else odds,
+        competition_id=competition_id,
+        kickoff_at=kickoff_at,
+        xg_stats=xg_stats,
+        secondary_probs=None if pure else secondary_probs,
+        hdc_line=None if pure else hdc_line,
+        hdc_odds=None if pure else hdc_odds,
+        hil_line=None if pure else hil_line,
+        hil_odds=None if pure else hil_odds,
+        rho=DEFAULT_RHO,
+        k_elo=V5_K_ELO,
+        k_rest=DEFAULT_K_REST,
+        xg_weight=DEFAULT_XG_WEIGHT,
+        elo_home_advantage=0.0,
+        max_stat_weight=1.0 if pure else V5_MAX_STAT_WEIGHT,
+        stat_prior_matches=V5_STAT_PRIOR_MATCHES,
+        devig_method="adaptive",
+        secondary_market_weight=V5_SECONDARY_MARKET_WEIGHT,
+        model_version=V5_PURE_MODEL_VERSION if pure else V5_MODEL_VERSION,
     )

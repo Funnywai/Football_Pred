@@ -47,7 +47,7 @@ class Settings(BaseSettings):
         "https://newsfeed.kicker.de/news/bundesliga,"
         "https://frenchfootballweekly.com/feed/"
     )
-    max_total_exposure_fraction: Decimal = Decimal("0.20")
+    max_total_exposure_fraction: Decimal = Decimal("0.30")
 
 
 @lru_cache

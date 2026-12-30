@@ -23,15 +23,15 @@ from packages.db.models import (
 )
 from packages.domain.enums import MarketType, MatchStatus, Side, SnapshotKind
 from packages.models.dixon_coles import (
-    DEFAULT_K_REST,
-    DEFAULT_MAX_STAT_WEIGHT,
-    DEFAULT_XG_WEIGHT,
-    V4_MODEL_VERSION,
+    V5_MODEL_VERSION,
+    adaptive_devig,
     extract_team_xg_rates,
-    fit_dc_glm_v4_ratings,
+    fit_dc_glm_v5_ratings,
     power_devig,
     power_devig_two_way,
-    predict_dc_elo_had,
+    predict_dc_elo_v5_had,
+    predict_hil_from_score_distribution,
+    secondary_market_had_probs,
 )
 from packages.shared.time import ensure_utc
 
@@ -262,6 +262,7 @@ def build_evidence_packet(
     odds: dict[str, str] = {}
     implied: dict[str, str] = {}
     power_devig_implied: dict[str, str] = {}
+    fair_devig_implied: dict[str, str] = {}
     overround: str | None = None
     odds_decimal_map: dict[Side, Decimal] = {}
     line_rows: list[MarketLine] = []
@@ -281,6 +282,12 @@ def build_evidence_packet(
                 power_devig_implied = {
                     side.value: str(prob.quantize(Decimal("0.0001")))
                     for side, prob in devig.items()
+                }
+            fair_devig = adaptive_devig(odds_decimal_map)
+            if fair_devig is not None:
+                fair_devig_implied = {
+                    side.value: str(prob.quantize(Decimal("0.0001")))
+                    for side, prob in fair_devig.items()
                 }
 
     market_movement: dict[str, Any] = {}
@@ -351,13 +358,29 @@ def build_evidence_packet(
         session, match, match.away_team_id, cutoff, limit=6, all_competitions=True
     )
 
-    dc_ratings = fit_dc_glm_v4_ratings(session, as_of=cutoff)
+    dc_ratings = fit_dc_glm_v5_ratings(session, as_of=cutoff)
     xg_rates = extract_team_xg_rates(session, match, as_of=cutoff)
     valid_had = (
         len(odds_decimal_map) == 3
         and all(v > Decimal(1) for v in odds_decimal_map.values())
     )
-    dc_pred = predict_dc_elo_had(
+    dc_pure = predict_dc_elo_v5_had(
+        dc_ratings,
+        match.home_team_id,
+        match.away_team_id,
+        competition_id=match.competition_id,
+        kickoff_at=match.kickoff_at,
+        xg_stats=xg_rates,
+        pure=True,
+    )
+    sec_had = secondary_market_had_probs(
+        dc_pure.prediction.score_distribution,
+        hdc_line=hdc_line,
+        hdc_odds=hdc_odds,
+        hil_line=hil_line,
+        hil_odds=hil_odds,
+    )
+    dc_pred = predict_dc_elo_v5_had(
         dc_ratings,
         match.home_team_id,
         match.away_team_id,
@@ -365,19 +388,44 @@ def build_evidence_packet(
         competition_id=match.competition_id,
         kickoff_at=match.kickoff_at,
         xg_stats=xg_rates,
+        secondary_probs=sec_had,
         hdc_line=hdc_line,
         hdc_odds=hdc_odds,
         hil_line=hil_line,
         hil_odds=hil_odds,
-        k_rest=DEFAULT_K_REST,
-        xg_weight=DEFAULT_XG_WEIGHT,
-        max_stat_weight=DEFAULT_MAX_STAT_WEIGHT,
-        model_version=V4_MODEL_VERSION,
+        pure=False,
     )
+    hil_quant: dict[str, Any] | None = None
+    if hil_line is not None and hil_summary is not None:
+        pure_hil_pair = predict_hil_from_score_distribution(
+            dc_pure.prediction.score_distribution, hil_line
+        )
+        if pure_hil_pair is not None:
+            exp_goals = sum(
+                (Decimal(hg + ag) * prob for (hg, ag), prob in dc_pure.prediction.score_distribution.items()),
+                Decimal(0),
+            )
+            hil_quant = {
+                "line": hil_line,
+                "expected_total_goals": str(exp_goals.quantize(Decimal("0.01"))),
+                "pure_hil": {
+                    "H": str(pure_hil_pair[0].quantize(Decimal("0.0001"))),
+                    "L": str(pure_hil_pair[1].quantize(Decimal("0.0001"))),
+                },
+            }
+            mkt_hil = hil_summary.get("power_devig_implied")
+            if isinstance(mkt_hil, dict) and "H" in mkt_hil and "L" in mkt_hil:
+                p_over_blend = Decimal("0.30") * pure_hil_pair[0] + Decimal("0.70") * Decimal(str(mkt_hil["H"]))
+                p_under_blend = Decimal(1) - p_over_blend
+                hil_quant["blended_hil"] = {
+                    "H": str(p_over_blend.quantize(Decimal("0.0001"))),
+                    "L": str(p_under_blend.quantize(Decimal("0.0001"))),
+                }
+
     rest_home = dc_ratings.team_rest_days(match.home_team_id, match.kickoff_at)
     rest_away = dc_ratings.team_rest_days(match.away_team_id, match.kickoff_at)
     quantitative_model: dict[str, Any] = {
-        "model_version": V4_MODEL_VERSION,
+        "model_version": V5_MODEL_VERSION,
         "pure_probabilities": {
             side.value: str(prob.quantize(Decimal("0.0001")))
             for side, prob in dc_pred.pure_probabilities.items()
@@ -387,6 +435,15 @@ def build_evidence_packet(
             "D": str(dc_pred.prediction.p_draw.quantize(Decimal("0.0001"))),
             "A": str(dc_pred.prediction.p_away.quantize(Decimal("0.0001"))),
         },
+        "secondary_implied_had": (
+            {
+                side.value: str(prob.quantize(Decimal("0.0001")))
+                for side, prob in sec_had.items()
+            }
+            if sec_had is not None
+            else None
+        ),
+        "hil_probabilities": hil_quant,
         "stat_weight": str(dc_pred.stat_weight),
         "min_effective_matches": str(dc_pred.min_effective_matches),
         "elo": {
@@ -467,6 +524,7 @@ def build_evidence_packet(
             "odds": odds,
             "implied": implied,
             "power_devig_implied": power_devig_implied,
+            "fair_devig_implied": fair_devig_implied,
             "overround": overround,
             "market_movement": market_movement,
             "secondary_markets": secondary_markets,
